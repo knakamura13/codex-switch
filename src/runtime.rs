@@ -6176,6 +6176,44 @@ mod tests {
         assert!(state.active_usage.is_none());
     }
 
+    #[tokio::test]
+    async fn carried_usage_for_another_account_is_not_applied() {
+        let (background, _rx) = mpsc::channel(1);
+        let mut state = proxy_state(background);
+        state.app_server_account_id = Some("account-a".to_string());
+        state.pending_carried_usage = Some((
+            "account-c".to_string(),
+            super::CarriedUsage {
+                info: healthy_usage_for_tests(),
+                observed_at: Instant::now(),
+            },
+        ));
+        state.set_runtime_loaded_auth(runtime_loaded_auth("account-b"));
+        assert!(state.active_usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn carried_usage_at_the_soft_limit_still_refuses_turns() {
+        let (background, _rx) = mpsc::channel(1);
+        let mut state = proxy_state(background);
+        state.app_server_account_id = Some("account-a".to_string());
+        let hot = rate_limit_notification_usage(&rate_limit_notification_with_windows(
+            Some((96.0, Some(300))),
+            None,
+            None,
+        ))
+        .expect("hot usage fixture parses");
+        state.pending_carried_usage = Some((
+            "account-b".to_string(),
+            super::CarriedUsage {
+                info: hot,
+                observed_at: Instant::now(),
+            },
+        ));
+        state.set_runtime_loaded_auth(runtime_loaded_auth("account-b"));
+        assert!(credit_gate_refuses_usage(state.active_usage.as_ref()));
+    }
+
     fn runtime_loaded_auth(account_id: &str) -> RuntimeLoadedAuth {
         RuntimeLoadedAuth {
             chatgpt_user_id: None,
