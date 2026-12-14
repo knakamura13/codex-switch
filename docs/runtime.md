@@ -43,7 +43,8 @@ codex-switch run --codex-bin /path/to/codex -- resume
 through a local WebSocket proxy, and forwards the supplied Codex arguments.
 
 If the startup check finds that the current account is usage-limited but no usable replacement
-exists, `run` continues with the current Codex auth instead of blocking startup.
+exists, `run` continues with the current Codex auth instead of blocking startup. The credit guard
+then refuses new turns once a usage notification shows the window at 95% or more.
 
 ## In-session switching
 
@@ -60,7 +61,8 @@ Normal rate-limit updates do not block the TUI on usage API calls. Selecting a r
 applying it to a running session are separate steps: runtime login waits until the active turns
 finish, fail, or are cancelled by the user. This includes other loaded threads and subagents;
 waiting for approval or user input still counts as active work. Long-running turns can delay a
-switch indefinitely. codex-switch does not automatically cancel or replay a turn.
+switch indefinitely. codex-switch does not automatically replay a turn. The fork's hard-limit trigger is the exception and
+interrupts running turns; see [Extra usage credit guard](#extra-usage-credit-guard-fork).
 
 Before logging in, the proxy checks the app-server's loaded thread states and briefly holds new
 client requests until login finishes. Stream output, approval replies, and cancellation continue
@@ -90,6 +92,27 @@ in-flight response or suppress unrelated network-policy errors.
 Runtime switching requires ChatGPT OAuth accounts. API key accounts are not usage-checkable and
 cannot be applied to a running app-server. Explicitly switching to one still updates `auth.json`
 for the next Codex process, while an existing managed session keeps its current runtime auth.
+
+## Extra usage credit guard (fork)
+
+This fork keeps extra usage credits unused unless you allow them. It applies to `run` sessions and
+uses each account's `account/rateLimits/updated` notifications.
+
+- **Refuse at 95%.** When the active account's 5-hour or weekly window is at 95% or more, or reports
+  a reached limit, `turn/start` and `turn/steer` requests get an error. The TUI stays open, and the
+  error names `codex-switch credits allow`.
+- **Interrupt at 100%.** On the hard trigger, codex-switch sends `turn/interrupt` for each running
+  turn, then applies a usable replacement if one exists. The interrupted turn is not replayed.
+- **Override.** `codex-switch credits allow` lifts both rules for every running session.
+  `codex-switch credits block` restores them. The setting is the file
+  `~/.codex-switch/allow-credits`, read on each request. It persists until blocked.
+
+Limits:
+
+- The guard acts only after an account's first rate-limit notification. Until then it has no usage
+  data and allows turns. This includes the first turn after a switch to another account.
+- A turn that starts below 95% can cross 100% partway through. The interrupt then stops it.
+- Credit balances are not reported while credits are present, so the guard cannot measure spend.
 
 ## Diagnostics
 

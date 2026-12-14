@@ -13,11 +13,21 @@ TUI.
 
 ## Quick start
 
-Install from crates.io:
+This fork is not published to crates.io. Install it from GitHub:
 
 ```sh
-cargo install codex-switch
+cargo install --git https://github.com/knakamura13/codex-switch --locked
 ```
+
+Or install from a clone, which also works for local edits:
+
+```sh
+git clone https://github.com/knakamura13/codex-switch
+cd codex-switch
+cargo install --path . --locked
+```
+
+Upstream releases on crates.io (`cargo install codex-switch`) do not include the credit guard.
 
 Add accounts, inspect their quota, and start a managed Codex session:
 
@@ -31,6 +41,45 @@ codex-switch run -- resume
 Use `codex-switch run` anywhere you would normally start an interactive Codex session. Arguments
 for Codex must appear after `--`; for example, `codex-switch run -- resume --last` starts
 `codex resume --last` with runtime account switching enabled.
+
+## Two-account setup
+
+Use this walkthrough for one personal and one work ChatGPT account.
+
+1. Log in to each account once. Device authorization prints a URL and a code. Open the URL in the
+   Chrome profile for that account:
+
+   ```sh
+   codex-switch login work --device-auth
+   codex-switch login personal --device-auth
+   ```
+
+   Logins do not change `~/.codex/auth.json`, so a Codex session that is already running keeps working.
+
+2. Confirm both accounts report quota, and that extra usage credits are blocked:
+
+   ```sh
+   codex-switch usage --all
+   codex-switch credits status
+   ```
+
+3. Quit the ChatGPT desktop app before you run `switch`. `switch` refuses while unmanaged Codex
+   processes run. Whether the desktop app counts as one is not verified.
+
+4. Start Codex through codex-switch instead of `codex`:
+
+   ```sh
+   codex-switch run
+   ```
+
+Then:
+
+- At 95% on the active account, the next turn is refused and the TUI shows an error. A usable
+  replacement takes over if one exists. Otherwise, wait for the window to reset.
+- At 100%, a running turn is interrupted. Send the request again after the switch.
+- To use credits for one stretch of work, run `codex-switch credits allow`. Run
+  `codex-switch credits block` when you finish. The setting applies to every running session until
+  you block it.
 
 ## Highlights
 
@@ -64,6 +113,8 @@ Run `codex-switch --help` to list every command, or
 monitors usage signals. Usage-limit errors and hard-limit notifications trigger recovery attempts;
 best-effort checks also run in the background. A usable replacement is applied to the running
 app-server after active turns finish, without restarting the TUI or automatically replaying work.
+The fork's hard-limit trigger is the exception: it interrupts running turns first. See
+[Extra usage credits](#extra-usage-credits).
 
 Runtime switching requires ChatGPT OAuth accounts. API key accounts can still be stored and used
 for explicit switches, but they are not usage-checkable and cannot be hot-loaded into a managed
@@ -81,7 +132,8 @@ This fork keeps extra usage credits unused by default. Under `run`:
 
 The override is a flag file at `~/.codex-switch/allow-credits`, read on each request. It stays
 on until you block it. The balance is not reported while credits are present, so overage size is
-not measured.
+not measured. The guard acts only after an account's first rate-limit notification. Until then it
+has no usage data and allows turns.
 
 ## Documentation
 
