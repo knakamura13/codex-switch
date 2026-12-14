@@ -40,6 +40,7 @@ use crate::runtime_log as runtime_logging;
 use crate::store;
 use crate::token;
 use crate::types::{AuthData, StoredAccount, UsageInfo};
+use crate::usage;
 
 mod turn_gate;
 use turn_gate::TurnGate;
@@ -58,7 +59,9 @@ const LEGACY_RUNTIME_TOKEN_PREFIX: &str = "ws-token-";
 const LEGACY_RUNTIME_TOKEN_GRACE_PERIOD: Duration = Duration::from_secs(60);
 /// A window at or above this percent refuses new turns unless extra usage credits are allowed.
 const CREDIT_GATE_PERCENT: f64 = 100.0 - DEFAULT_MIN_SAFE_HEADROOM;
-const CREDIT_GATE_MESSAGE: &str = "Quota is nearly used up on the active account and no usable replacement is available. Run `codex-switch credits allow` to permit extra usage credits, or wait for the window to reset.";
+const CREDIT_GATE_MESSAGE: &str = "Quota for the active account is unknown or nearly used up. Wait for a replacement or a window reset, or run `codex-switch credits allow` to permit extra usage credits.";
+/// How long to wait before retrying a failed usage fetch for the active account.
+const USAGE_REFRESH_RETRY: Duration = Duration::from_secs(15);
 pub(crate) const AUTO_SWITCH_MAINTENANCE_MIN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const AUTO_SWITCH_MAINTENANCE_MAX_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const AUTO_SWITCH_SOFT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -2358,6 +2361,7 @@ async fn proxy_websockets(
         state
             .advance_deferred_login(&mut app_server_write, &mut client_write)
             .await?;
+        state.start_usage_refresh_if_due(Instant::now());
         while let Some(message) = state.turn_gate.pop_released() {
             if let Some(value) = message_json(&message)? {
                 state.turn_gate.observe_client(&value);
@@ -2376,6 +2380,14 @@ async fn proxy_websockets(
                 }
             } => {
                 state.complete_auth_refresh(&mut app_server_write, result).await?;
+            }
+            result = async {
+                match state.usage_refresh.as_mut() {
+                    Some(refresh) => (&mut refresh.result).await,
+                    None => pending().await,
+                }
+            } => {
+                state.complete_usage_refresh(result, Instant::now());
             }
             command = runtime_commands.recv(), if runtime_commands_open => {
                 match command {
@@ -2465,10 +2477,44 @@ struct ProxyState {
     turn_gate: TurnGate,
     deferred_login: Option<RuntimeLoginCommand>,
     deferred_login_failure: Option<DeferredLoginFailure>,
-    /// Latest rate-limit snapshot for the account the app-server currently uses.
+    /// Latest usage for the account the app-server currently uses. `None` means unknown.
     active_usage: Option<UsageInfo>,
+    /// When to fetch `active_usage` from the usage API. `None` means no fetch is pending.
+    usage_refresh_due_at: Option<Instant>,
+    /// A usage fetch running in the background, if any.
+    usage_refresh: Option<UsageRefresh>,
     /// Request ids of `turn/interrupt` calls the proxy sent. Their responses are not forwarded.
     interrupt_request_ids: HashSet<String>,
+}
+
+struct UsageRefresh {
+    account_id: String,
+    result: oneshot::Receiver<Result<UsageInfo>>,
+}
+
+/// Usage for the active account in tests, where no usage API is reachable.
+#[cfg(test)]
+fn healthy_usage_for_tests() -> UsageInfo {
+    rate_limit_notification_usage(&json!({
+        "method": "account/rateLimits/updated",
+        "params": {"rateLimits": {
+            "limitId": "codex",
+            "limitName": null,
+            "primary": {"usedPercent": 10.0, "windowDurationMins": 300, "resetsAt": 1_800_000_000},
+            "secondary": {"usedPercent": 10.0, "windowDurationMins": 10080, "resetsAt": 1_800_500_000},
+            "credits": null,
+            "planType": "plus",
+            "rateLimitReachedType": null
+        }}
+    }))
+    .expect("healthy usage fixture parses")
+}
+
+/// Marks the active account's usage as known and healthy, so tests can send turns without a usage fetch.
+#[cfg(test)]
+fn seed_healthy_usage_for_tests(state: &mut ProxyState) {
+    state.active_usage = Some(healthy_usage_for_tests());
+    state.usage_refresh_due_at = None;
 }
 
 struct DeferredLoginFailure {
@@ -2503,6 +2549,8 @@ impl ProxyState {
             deferred_login: None,
             deferred_login_failure: None,
             active_usage: None,
+            usage_refresh_due_at: Some(Instant::now()),
+            usage_refresh: None,
             interrupt_request_ids: HashSet::new(),
             request_prefix,
             next_request_id: 1,
@@ -2524,9 +2572,13 @@ impl ProxyState {
         id
     }
 
-    /// True when a new turn would run on quota that is nearly or fully used, and credits are not allowed.
+    /// True when a new turn must be refused: usage is unknown or nearly used up, and credits are not allowed.
     fn credit_gate_refuses(&self) -> bool {
         !store::credit_override_enabled() && credit_gate_refuses_usage(self.active_usage.as_ref())
+    }
+
+    fn usage_refresh_due(&self, now: Instant) -> bool {
+        self.usage_refresh_due_at.is_some_and(|due| due <= now)
     }
 
     fn mark_activity(&mut self, now: Instant) {
@@ -2543,6 +2595,8 @@ impl ProxyState {
         if self.app_server_account_id.as_deref() != Some(loaded_auth.account_id.as_str()) {
             // Usage from the previous account must not gate the new one.
             self.active_usage = None;
+            self.usage_refresh = None;
+            self.usage_refresh_due_at = Some(Instant::now());
         }
         self.app_server_account_id = Some(loaded_auth.account_id.clone());
         self.app_server_account_label = Some(loaded_auth.account_label.clone());
@@ -3271,11 +3325,13 @@ fn rate_limit_notification_usage(value: &Value) -> Option<UsageInfo> {
     Some(params.rate_limits.into_usage_info())
 }
 
+/// Unknown usage, a usage error, a reached limit, or a window at the soft limit all refuse turns.
 fn credit_gate_refuses_usage(usage: Option<&UsageInfo>) -> bool {
     let Some(usage) = usage else {
-        return false;
+        return true;
     };
-    usage.rate_limit_reached_type.is_some()
+    usage.error.is_some()
+        || usage.rate_limit_reached_type.is_some()
         || [usage.primary_used_percent, usage.secondary_used_percent]
             .into_iter()
             .flatten()
@@ -3287,6 +3343,81 @@ fn is_turn_admission(value: &Value) -> bool {
         value.get("method").and_then(Value::as_str),
         Some("turn/start" | "turn/steer")
     )
+}
+
+impl ProxyState {
+    /// Starts a background usage fetch for the active account when one is due. The proxy loop keeps
+    /// running while the fetch is in flight.
+    fn start_usage_refresh_if_due(&mut self, now: Instant) {
+        if self.usage_refresh.is_some() || !self.usage_refresh_due(now) {
+            return;
+        }
+        self.usage_refresh_due_at = None;
+        let account = match active_stored_account(self) {
+            Ok(account) => account,
+            Err(err) => {
+                tracing::warn!(target: "codex_switch", "active account usage check skipped: {err:#}");
+                self.active_usage = None;
+                self.usage_refresh_due_at = Some(now + USAGE_REFRESH_RETRY);
+                return;
+            }
+        };
+        let (sender, result) = oneshot::channel();
+        let account_id = account.id.clone();
+        tokio::spawn(async move {
+            let _ = sender.send(usage::get_account_usage_without_auth_write(&account).await);
+        });
+        self.usage_refresh = Some(UsageRefresh { account_id, result });
+    }
+
+    /// Stores a finished usage fetch. A failed fetch leaves usage unknown and schedules a retry.
+    fn complete_usage_refresh(
+        &mut self,
+        result: std::result::Result<Result<UsageInfo>, oneshot::error::RecvError>,
+        now: Instant,
+    ) {
+        let Some(refresh) = self.usage_refresh.take() else {
+            return;
+        };
+        if self
+            .app_server_account_id
+            .as_deref()
+            .is_some_and(|current| current != refresh.account_id)
+        {
+            // The account changed while the fetch ran; the new account schedules its own fetch.
+            return;
+        }
+        match result {
+            Ok(Ok(usage)) => {
+                self.active_usage = Some(usage);
+                self.usage_refresh_due_at = None;
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(target: "codex_switch", "active account usage fetch failed: {err:#}");
+                self.active_usage = None;
+                self.usage_refresh_due_at = Some(now + USAGE_REFRESH_RETRY);
+            }
+            Err(_) => {
+                self.active_usage = None;
+                self.usage_refresh_due_at = Some(now + USAGE_REFRESH_RETRY);
+            }
+        }
+    }
+}
+
+fn active_stored_account(state: &ProxyState) -> Result<StoredAccount> {
+    let store = store::load_accounts()?;
+    let account_id = match state.app_server_account_id.clone() {
+        Some(account_id) => account_id,
+        None => auth_json::current_stored_account_best_effort(&store)
+            .map(|account| account.id)
+            .context("No active stored account for usage check")?,
+    };
+    store
+        .accounts
+        .into_iter()
+        .find(|account| account.id == account_id)
+        .context("Active account is not in the account store")
 }
 
 /// Interrupts running turns so they stop spending credits. Skipped when credits are allowed.
@@ -3823,7 +3954,8 @@ mod tests {
         ActiveAccountReconcileState, AutoSwitchLoginMode, AutoSwitchResult,
         BackgroundAutoSwitchQueueStatus, BackgroundRuntimeRequest, CurrentAccountSnapshot,
         ExternalAuthPayload, LEGACY_RUNTIME_TOKEN_GRACE_PERIOD, LEGACY_RUNTIME_TOKEN_PREFIX,
-        credit_gate_refuses_usage, is_turn_admission, rate_limit_notification_usage,
+        credit_gate_refuses_usage, healthy_usage_for_tests, is_turn_admission,
+        rate_limit_notification_usage,
         LegacyRuntimeTokenCleanup, PendingInternalRequest, PendingLoginStatus,
         PreparedAccountLogin, ProxyState, RUNTIME_WEBSOCKET_MAX_FRAME_SIZE,
         RUNTIME_WEBSOCKET_MAX_MESSAGE_SIZE, RateLimitAutoSwitchTrigger, RuntimeAuthState,
@@ -5897,6 +6029,50 @@ mod tests {
         ProxyState::new(background_requests, coordinator, runtime_auth_sender())
     }
 
+    #[tokio::test]
+    async fn usage_refresh_success_stores_usage_and_clears_retry() {
+        let (background, _rx) = mpsc::channel(1);
+        let mut state = proxy_state(background);
+        let (_sender, receiver) = oneshot::channel();
+        state.usage_refresh = Some(super::UsageRefresh {
+            account_id: "account-a".to_string(),
+            result: receiver,
+        });
+        state.complete_usage_refresh(Ok(Ok(healthy_usage_for_tests())), Instant::now());
+        assert!(state.active_usage.is_some());
+        assert!(state.usage_refresh_due_at.is_none());
+        assert!(state.usage_refresh.is_none());
+    }
+
+    #[tokio::test]
+    async fn usage_refresh_failure_keeps_usage_unknown_and_schedules_retry() {
+        let (background, _rx) = mpsc::channel(1);
+        let mut state = proxy_state(background);
+        let (_sender, receiver) = oneshot::channel();
+        state.usage_refresh = Some(super::UsageRefresh {
+            account_id: "account-a".to_string(),
+            result: receiver,
+        });
+        let now = Instant::now();
+        state.complete_usage_refresh(Ok(Err(anyhow::anyhow!("usage API unreachable"))), now);
+        assert!(state.active_usage.is_none());
+        assert_eq!(state.usage_refresh_due_at, Some(now + super::USAGE_REFRESH_RETRY));
+    }
+
+    #[tokio::test]
+    async fn usage_refresh_for_a_replaced_account_is_ignored() {
+        let (background, _rx) = mpsc::channel(1);
+        let mut state = proxy_state(background);
+        state.app_server_account_id = Some("account-b".to_string());
+        let (_sender, receiver) = oneshot::channel();
+        state.usage_refresh = Some(super::UsageRefresh {
+            account_id: "account-a".to_string(),
+            result: receiver,
+        });
+        state.complete_usage_refresh(Ok(Ok(healthy_usage_for_tests())), Instant::now());
+        assert!(state.active_usage.is_none());
+    }
+
     fn runtime_loaded_auth(account_id: &str) -> RuntimeLoadedAuth {
         RuntimeLoadedAuth {
             chatgpt_user_id: None,
@@ -6104,7 +6280,7 @@ mod tests {
     }
 
     #[test]
-    fn credit_gate_allows_usage_below_soft_limit_and_unknown_usage() {
+    fn credit_gate_allows_usage_below_soft_limit() {
         let below = rate_limit_notification_with_windows(
             Some((94.0, Some(300))),
             Some((94.0, Some(10080))),
@@ -6113,7 +6289,11 @@ mod tests {
         assert!(!credit_gate_refuses_usage(
             rate_limit_notification_usage(&below).as_ref()
         ));
-        assert!(!credit_gate_refuses_usage(None));
+    }
+
+    #[test]
+    fn credit_gate_refuses_unknown_usage() {
+        assert!(credit_gate_refuses_usage(None));
     }
 
     #[test]

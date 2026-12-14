@@ -124,7 +124,7 @@ session. See [Runtime auto-switching](docs/runtime.md) for triggers, limitations
 
 This fork keeps extra usage credits unused by default. Under `run`:
 
-- At 95% or more on the 5-hour or weekly window, new turns are refused with an error in the TUI
+- At 95% or more on the 5-hour or weekly window, or while usage is unknown, new turns are refused with an error in the TUI
   until a replacement account takes over or the window resets.
 - At 100% on either window, running turns are interrupted before the switch to a replacement.
 - `codex-switch credits allow` lifts both rules for every running session. `codex-switch credits block`
@@ -132,8 +132,8 @@ This fork keeps extra usage credits unused by default. Under `run`:
 
 The override is a flag file at `~/.codex-switch/allow-credits`, read on each request. It stays
 on until you block it. The balance is not reported while credits are present, so overage size is
-not measured. The guard acts only after an account's first rate-limit notification. Until then it
-has no usage data and allows turns.
+not measured. At startup and after each account switch, the guard fetches the active account's usage.
+While that usage is unknown, turns are refused. A failed fetch retries every 15 seconds.
 
 ## Documentation
 

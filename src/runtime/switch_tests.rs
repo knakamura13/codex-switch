@@ -123,6 +123,7 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     let mut state = ProxyState::new(background.clone(), coordinator.clone(), runtime_auth);
     let payload = external_auth_payload_from_fresh_account(a.clone()).unwrap();
     state.set_runtime_loaded_auth(runtime_loaded_auth_from_account_and_payload(a, &payload));
+    seed_healthy_usage_for_tests(&mut state);
     let task = tokio::spawn(async move {
         proxy_websockets(proxy_client, proxy_server, &mut state, &mut command_rx).await
     });

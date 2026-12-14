@@ -44,7 +44,7 @@ through a local WebSocket proxy, and forwards the supplied Codex arguments.
 
 If the startup check finds that the current account is usage-limited but no usable replacement
 exists, `run` continues with the current Codex auth instead of blocking startup. The credit guard
-then refuses new turns once a usage notification shows the window at 95% or more.
+then refuses new turns until its usage is known and below 95%.
 
 ## In-session switching
 
@@ -99,7 +99,7 @@ This fork keeps extra usage credits unused unless you allow them. It applies to 
 uses each account's `account/rateLimits/updated` notifications.
 
 - **Refuse at 95%.** When the active account's 5-hour or weekly window is at 95% or more, or reports
-  a reached limit, `turn/start` and `turn/steer` requests get an error. The TUI stays open, and the
+  a reached limit, or its usage is unknown, `turn/start` and `turn/steer` requests get an error. The TUI stays open, and the
   error names `codex-switch credits allow`.
 - **Interrupt at 100%.** On the hard trigger, codex-switch sends `turn/interrupt` for each running
   turn, then applies a usable replacement if one exists. The interrupted turn is not replayed.
@@ -109,8 +109,9 @@ uses each account's `account/rateLimits/updated` notifications.
 
 Limits:
 
-- The guard acts only after an account's first rate-limit notification. Until then it has no usage
-  data and allows turns. This includes the first turn after a switch to another account.
+- The guard fetches the active account's usage at startup and after every switch. Until that fetch
+  succeeds, usage is unknown and turns are refused. A failed fetch retries every 15 seconds. Use
+  `codex-switch credits allow` to proceed while usage is unknown.
 - A turn that starts below 95% can cross 100% partway through. The interrupt then stops it.
 - Credit balances are not reported while credits are present, so the guard cannot measure spend.
 
