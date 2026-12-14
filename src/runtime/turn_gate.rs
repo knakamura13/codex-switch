@@ -85,6 +85,19 @@ impl TurnGate {
         *self = Self::new(self.prefix.trim_end_matches("/activity/").to_string());
     }
 
+    /// Turns the app-server reported as started and not yet completed, as (thread, turn) pairs.
+    pub(super) fn running_turns(&self) -> Vec<(String, String)> {
+        self.activity
+            .iter()
+            .flat_map(|(thread, activity)| {
+                activity
+                    .turns
+                    .iter()
+                    .map(move |turn| (thread.clone(), turn.clone()))
+            })
+            .collect()
+    }
+
     fn busy(&self) -> bool {
         !self.requests.is_empty()
             || self

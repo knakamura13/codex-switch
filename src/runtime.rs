@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::future::pending;
@@ -31,7 +31,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::account_selector::{self, SelectionConfig};
+use crate::account_selector::{self, DEFAULT_MIN_SAFE_HEADROOM, SelectionConfig};
 use crate::auth_json;
 use crate::auto_switch::{self, AutoSwitchPlan, AutoSwitchResult};
 use crate::codex_http;
@@ -39,7 +39,7 @@ use crate::redaction::redact_known_secrets;
 use crate::runtime_log as runtime_logging;
 use crate::store;
 use crate::token;
-use crate::types::{AuthData, StoredAccount};
+use crate::types::{AuthData, StoredAccount, UsageInfo};
 
 mod turn_gate;
 use turn_gate::TurnGate;
@@ -56,6 +56,9 @@ const APP_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const APP_SERVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const LEGACY_RUNTIME_TOKEN_PREFIX: &str = "ws-token-";
 const LEGACY_RUNTIME_TOKEN_GRACE_PERIOD: Duration = Duration::from_secs(60);
+/// A window at or above this percent refuses new turns unless extra usage credits are allowed.
+const CREDIT_GATE_PERCENT: f64 = 100.0 - DEFAULT_MIN_SAFE_HEADROOM;
+const CREDIT_GATE_MESSAGE: &str = "Quota is nearly used up on the active account and no usable replacement is available. Run `codex-switch credits allow` to permit extra usage credits, or wait for the window to reset.";
 pub(crate) const AUTO_SWITCH_MAINTENANCE_MIN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const AUTO_SWITCH_MAINTENANCE_MAX_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const AUTO_SWITCH_SOFT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -2400,6 +2403,15 @@ async fn proxy_websockets(
                         }
                         continue;
                     }
+                    if is_turn_admission(&value) && state.credit_gate_refuses() {
+                        send_error_response(
+                            &mut client_write,
+                            value.get("id").cloned(),
+                            CREDIT_GATE_MESSAGE,
+                        )
+                        .await?;
+                        continue;
+                    }
                     state.turn_gate.observe_client(&value);
                 }
                 if !handle_client_proxy_message(
@@ -2453,6 +2465,10 @@ struct ProxyState {
     turn_gate: TurnGate,
     deferred_login: Option<RuntimeLoginCommand>,
     deferred_login_failure: Option<DeferredLoginFailure>,
+    /// Latest rate-limit snapshot for the account the app-server currently uses.
+    active_usage: Option<UsageInfo>,
+    /// Request ids of `turn/interrupt` calls the proxy sent. Their responses are not forwarded.
+    interrupt_request_ids: HashSet<String>,
 }
 
 struct DeferredLoginFailure {
@@ -2486,6 +2502,8 @@ impl ProxyState {
             turn_gate: TurnGate::new(request_prefix.clone()),
             deferred_login: None,
             deferred_login_failure: None,
+            active_usage: None,
+            interrupt_request_ids: HashSet::new(),
             request_prefix,
             next_request_id: 1,
             pending_internal: HashMap::new(),
@@ -2506,6 +2524,11 @@ impl ProxyState {
         id
     }
 
+    /// True when a new turn would run on quota that is nearly or fully used, and credits are not allowed.
+    fn credit_gate_refuses(&self) -> bool {
+        !store::credit_override_enabled() && credit_gate_refuses_usage(self.active_usage.as_ref())
+    }
+
     fn mark_activity(&mut self, now: Instant) {
         if now.saturating_duration_since(self.runtime_auth_state.last_activity_at)
             < RUNTIME_ACTIVITY_UPDATE_MIN_INTERVAL
@@ -2517,6 +2540,10 @@ impl ProxyState {
     }
 
     fn set_runtime_loaded_auth(&mut self, loaded_auth: RuntimeLoadedAuth) {
+        if self.app_server_account_id.as_deref() != Some(loaded_auth.account_id.as_str()) {
+            // Usage from the previous account must not gate the new one.
+            self.active_usage = None;
+        }
         self.app_server_account_id = Some(loaded_auth.account_id.clone());
         self.app_server_account_label = Some(loaded_auth.account_label.clone());
         self.app_server_snapshot = loaded_auth.current_snapshot.clone();
@@ -3177,6 +3204,16 @@ async fn handle_app_server_proxy_message(
     let mut should_forward = true;
     let mut client_notification = None;
     if let Some(value) = message_json(&message)? {
+        if let Some(usage) = rate_limit_notification_usage(&value) {
+            state.active_usage = Some(usage);
+        }
+        if value
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| state.interrupt_request_ids.remove(id))
+        {
+            should_forward = false;
+        }
         let internal_response = state.handle_internal_response(&value);
         if internal_response.handled {
             should_forward = false;
@@ -3206,6 +3243,7 @@ async fn handle_app_server_proxy_message(
     }
     match auto_switch_trigger {
         RateLimitAutoSwitchTrigger::Hard => {
+            interrupt_running_turns(app_server_write, state).await?;
             let _ = state.queue_hard_auto_switch();
         }
         RateLimitAutoSwitchTrigger::Soft => {
@@ -3224,18 +3262,64 @@ enum RateLimitAutoSwitchTrigger {
     Hard,
 }
 
-fn classify_rate_limit_notification(value: &Value) -> RateLimitAutoSwitchTrigger {
+fn rate_limit_notification_usage(value: &Value) -> Option<UsageInfo> {
     if value.get("method").and_then(Value::as_str) != Some("account/rateLimits/updated") {
-        return RateLimitAutoSwitchTrigger::None;
+        return None;
     }
-    let Some(params) = value.get("params") else {
+    let params = value.get("params")?;
+    let params = serde_json::from_value::<AccountRateLimitsUpdatedParams>(params.clone()).ok()?;
+    Some(params.rate_limits.into_usage_info())
+}
+
+fn credit_gate_refuses_usage(usage: Option<&UsageInfo>) -> bool {
+    let Some(usage) = usage else {
+        return false;
+    };
+    usage.rate_limit_reached_type.is_some()
+        || [usage.primary_used_percent, usage.secondary_used_percent]
+            .into_iter()
+            .flatten()
+            .any(|used| used >= CREDIT_GATE_PERCENT)
+}
+
+fn is_turn_admission(value: &Value) -> bool {
+    matches!(
+        value.get("method").and_then(Value::as_str),
+        Some("turn/start" | "turn/steer")
+    )
+}
+
+/// Interrupts running turns so they stop spending credits. Skipped when credits are allowed.
+async fn interrupt_running_turns(
+    app_server_write: &mut SplitSink<WsStream, Message>,
+    state: &mut ProxyState,
+) -> Result<()> {
+    if store::credit_override_enabled() {
+        return Ok(());
+    }
+    for (thread_id, turn_id) in state.turn_gate.running_turns() {
+        let id = state.next_internal_request_id();
+        state.interrupt_request_ids.insert(id.clone());
+        app_server_write
+            .send(Message::Text(
+                json!({
+                    "id": id,
+                    "method": "turn/interrupt",
+                    "params": {"threadId": thread_id, "turnId": turn_id},
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .context("Failed to interrupt Codex turn on exhausted account")?;
+    }
+    Ok(())
+}
+
+fn classify_rate_limit_notification(value: &Value) -> RateLimitAutoSwitchTrigger {
+    let Some(info) = rate_limit_notification_usage(value) else {
         return RateLimitAutoSwitchTrigger::None;
     };
-    let Ok(params) = serde_json::from_value::<AccountRateLimitsUpdatedParams>(params.clone())
-    else {
-        return RateLimitAutoSwitchTrigger::None;
-    };
-    let info = params.rate_limits.into_usage_info();
     if auto_switch::usage_requires_switch(&info) {
         return RateLimitAutoSwitchTrigger::Hard;
     }
@@ -3739,6 +3823,7 @@ mod tests {
         ActiveAccountReconcileState, AutoSwitchLoginMode, AutoSwitchResult,
         BackgroundAutoSwitchQueueStatus, BackgroundRuntimeRequest, CurrentAccountSnapshot,
         ExternalAuthPayload, LEGACY_RUNTIME_TOKEN_GRACE_PERIOD, LEGACY_RUNTIME_TOKEN_PREFIX,
+        credit_gate_refuses_usage, is_turn_admission, rate_limit_notification_usage,
         LegacyRuntimeTokenCleanup, PendingInternalRequest, PendingLoginStatus,
         PreparedAccountLogin, ProxyState, RUNTIME_WEBSOCKET_MAX_FRAME_SIZE,
         RUNTIME_WEBSOCKET_MAX_MESSAGE_SIZE, RateLimitAutoSwitchTrigger, RuntimeAuthState,
@@ -5996,5 +6081,58 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn credit_gate_refuses_at_soft_limit_on_either_window() {
+        let five_hour = rate_limit_notification_with_windows(
+            Some((95.0, Some(300))),
+            Some((10.0, Some(10080))),
+            None,
+        );
+        assert!(credit_gate_refuses_usage(
+            rate_limit_notification_usage(&five_hour).as_ref()
+        ));
+        let weekly = rate_limit_notification_with_windows(
+            Some((10.0, Some(300))),
+            Some((96.0, Some(10080))),
+            None,
+        );
+        assert!(credit_gate_refuses_usage(
+            rate_limit_notification_usage(&weekly).as_ref()
+        ));
+    }
+
+    #[test]
+    fn credit_gate_allows_usage_below_soft_limit_and_unknown_usage() {
+        let below = rate_limit_notification_with_windows(
+            Some((94.0, Some(300))),
+            Some((94.0, Some(10080))),
+            None,
+        );
+        assert!(!credit_gate_refuses_usage(
+            rate_limit_notification_usage(&below).as_ref()
+        ));
+        assert!(!credit_gate_refuses_usage(None));
+    }
+
+    #[test]
+    fn credit_gate_refuses_when_rate_limit_reached_type_is_set() {
+        let reached = rate_limit_notification_with_windows(
+            Some((10.0, Some(300))),
+            None,
+            Some("rate_limit_reached"),
+        );
+        assert!(credit_gate_refuses_usage(
+            rate_limit_notification_usage(&reached).as_ref()
+        ));
+    }
+
+    #[test]
+    fn turn_admission_covers_start_and_steer_only() {
+        assert!(is_turn_admission(&json!({"id": 1, "method": "turn/start"})));
+        assert!(is_turn_admission(&json!({"id": 2, "method": "turn/steer"})));
+        assert!(!is_turn_admission(&json!({"id": 3, "method": "turn/interrupt"})));
+        assert!(!is_turn_admission(&json!({"id": 4, "method": "thread/read"})));
     }
 }

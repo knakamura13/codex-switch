@@ -102,6 +102,11 @@ pub enum Command {
         #[command(subcommand)]
         command: LogsCommand,
     },
+    /// Control whether turns may spend extra usage credits.
+    Credits {
+        #[command(subcommand)]
+        command: CreditsCommand,
+    },
     /// Show usage for one account, the current Codex auth account, or all accounts.
     Usage {
         /// Query every stored account.
@@ -136,6 +141,16 @@ pub enum Command {
         /// New account display name.
         new_name: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CreditsCommand {
+    /// Permit turns to spend extra usage credits once the 5-hour or weekly quota is exhausted.
+    Allow,
+    /// Refuse turns that would spend extra usage credits. This is the default.
+    Block,
+    /// Show whether extra usage credits are permitted.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]

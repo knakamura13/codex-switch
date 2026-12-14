@@ -29,7 +29,7 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use clap::Parser;
 use uuid::Uuid;
 
-use cli::{Cli, Command, LogsCommand};
+use cli::{Cli, Command, CreditsCommand, LogsCommand};
 use types::{
     AccountsStore, AuthData, ConsumeRateLimitResetCreditCode, StoredAccount, UsageInfo,
     UsageWindowData,
@@ -233,6 +233,24 @@ async fn run() -> Result<()> {
         Command::ResetUsage { account, yes } => {
             reset_usage(account.as_deref(), yes).await?;
         }
+        Command::Credits { command } => match command {
+            CreditsCommand::Allow => {
+                store::set_credit_override(true)?;
+                println!("Extra usage credits allowed until you run `codex-switch credits block`.");
+            }
+            CreditsCommand::Block => {
+                store::set_credit_override(false)?;
+                println!("Extra usage credits blocked. Turns are refused once quota runs out.");
+            }
+            CreditsCommand::Status => {
+                let state = if store::credit_override_enabled() {
+                    "allowed"
+                } else {
+                    "blocked"
+                };
+                println!("Extra usage credits: {state}");
+            }
+        },
         Command::Delete { account } => {
             let removed = store::remove_account_by_selector(&account)?;
             println!(

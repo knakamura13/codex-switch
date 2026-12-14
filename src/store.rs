@@ -29,6 +29,27 @@ pub fn accounts_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("accounts.json"))
 }
 
+fn credit_override_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("allow-credits"))
+}
+
+/// True when the user has permitted turns to spend extra usage credits.
+/// Any failure to read the flag counts as blocked.
+pub fn credit_override_enabled() -> bool {
+    credit_override_path().is_ok_and(|path| path.exists())
+}
+
+pub fn set_credit_override(allowed: bool) -> Result<()> {
+    let path = credit_override_path()?;
+    if allowed {
+        fs::create_dir_all(config_dir()?)?;
+        fs::write(&path, b"")?;
+    } else if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 fn accounts_lock_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("accounts.lock"))
 }

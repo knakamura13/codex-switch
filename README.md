@@ -69,6 +69,20 @@ Runtime switching requires ChatGPT OAuth accounts. API key accounts can still be
 for explicit switches, but they are not usage-checkable and cannot be hot-loaded into a managed
 session. See [Runtime auto-switching](docs/runtime.md) for triggers, limitations, and diagnostics.
 
+### Extra usage credits
+
+This fork keeps extra usage credits unused by default. Under `run`:
+
+- At 95% or more on the 5-hour or weekly window, new turns are refused with an error in the TUI
+  until a replacement account takes over or the window resets.
+- At 100% on either window, running turns are interrupted before the switch to a replacement.
+- `codex-switch credits allow` lifts both rules for every running session. `codex-switch credits block`
+  restores them. `codex-switch credits status` prints the current setting.
+
+The override is a flag file at `~/.codex-switch/allow-credits`, read on each request. It stays
+on until you block it. The balance is not reported while credits are present, so overage size is
+not measured.
+
 ## Documentation
 
 - [Account management](docs/accounts.md): login, import, export, switch, enable/disable, storage,
