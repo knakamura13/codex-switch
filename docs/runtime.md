@@ -111,7 +111,9 @@ Limits:
 
 - The guard fetches the active account's usage at startup, after every switch, and every 60 seconds.
   Until the first fetch succeeds, usage is unknown and turns are refused. A periodic fetch that
-  finds the account at 100% runs the same interrupt and switch as a notification. A failed fetch retries every 15 seconds. Use
+  finds the account at 100% runs the same interrupt and switch as a notification. After an automatic
+  switch, the usage that selected the replacement covers turns for up to 60 seconds, until the new
+  account's own fetch replaces it. Turns held during a switch are checked when they are released. A failed fetch retries every 15 seconds. Use
   `codex-switch credits allow` to proceed while usage is unknown.
 - A turn that starts below 95% can cross 100% partway through. The interrupt stops it only when
   codex-switch sees the 100% reading, from a notification or the next periodic fetch.

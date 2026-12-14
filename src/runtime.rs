@@ -1257,8 +1257,10 @@ async fn runtime_auto_switch_command_from_work(
     }
 
     let mut success_notification = None;
+    let mut carried_usage = None;
     let account = match work? {
         RuntimeAutoSwitchWork::Switch(plan) => {
+            carried_usage = carried_usage_from_plan(&plan);
             match auto_switch::commit_auto_switch_plan(plan, true)
                 .await
                 .ok()?
@@ -1286,7 +1288,10 @@ async fn runtime_auto_switch_command_from_work(
         return None;
     }
 
-    let prepared = prepare_login(account).await.ok()?;
+    let prepared = PreparedAccountLogin {
+        carried_usage,
+        ..prepare_login(account).await.ok()?
+    };
     if !coordinator.is_current_generation(generation) {
         return None;
     }
@@ -2504,6 +2509,8 @@ struct ProxyState {
     usage_refresh_due_at: Option<Instant>,
     /// A usage fetch running in the background, if any.
     usage_refresh: Option<UsageRefresh>,
+    /// Usage carried by the login that was last sent, keyed by the account it logs in to.
+    pending_carried_usage: Option<(String, CarriedUsage)>,
     /// Request ids of `turn/interrupt` calls the proxy sent. Their responses are not forwarded.
     interrupt_request_ids: HashSet<String>,
 }
@@ -2572,6 +2579,7 @@ impl ProxyState {
             active_usage: None,
             usage_refresh_due_at: Some(Instant::now()),
             usage_refresh: None,
+            pending_carried_usage: None,
             interrupt_request_ids: HashSet::new(),
             request_prefix,
             next_request_id: 1,
@@ -2613,9 +2621,15 @@ impl ProxyState {
     }
 
     fn set_runtime_loaded_auth(&mut self, loaded_auth: RuntimeLoadedAuth) {
+        let carried = self
+            .pending_carried_usage
+            .take()
+            .filter(|(account_id, _)| *account_id == loaded_auth.account_id)
+            .map(|(_, carried)| carried);
         if self.app_server_account_id.as_deref() != Some(loaded_auth.account_id.as_str()) {
-            // Usage from the previous account must not gate the new one.
-            self.active_usage = None;
+            // Usage from the previous account must not gate the new one. A switch keeps the
+            // usage that selected its target, while that reading is recent.
+            self.active_usage = carried.and_then(fresh_carried_usage);
             self.usage_refresh = None;
             self.usage_refresh_due_at = Some(Instant::now());
         }
@@ -2867,6 +2881,10 @@ impl ProxyState {
         }
 
         let loaded_auth = runtime_loaded_auth_from_prepared(&prepared, expected_snapshot.clone());
+        self.pending_carried_usage = prepared
+            .carried_usage
+            .clone()
+            .map(|carried| (prepared.account_id.clone(), carried));
         let request_id = self.next_internal_request_id();
         let request =
             login_request_from_payload(Value::String(request_id.clone()), &prepared.payload);
@@ -3755,6 +3773,33 @@ struct PreparedAccountLogin {
     account_label: String,
     payload: ExternalAuthPayload,
     current_snapshot: Option<CurrentAccountSnapshot>,
+    /// Usage that selected this account in an auto-switch, if the switch carries one.
+    carried_usage: Option<CarriedUsage>,
+}
+
+/// Usage for an account, with the time it was observed.
+#[derive(Debug, Clone)]
+struct CarriedUsage {
+    info: UsageInfo,
+    observed_at: Instant,
+}
+
+/// A carried reading older than this is not trusted to gate turns.
+fn fresh_carried_usage(carried: CarriedUsage) -> Option<UsageInfo> {
+    (carried.observed_at.elapsed() <= USAGE_REFRESH_INTERVAL).then_some(carried.info)
+}
+
+/// The usage that selected a switch's target account, taken before the plan is committed.
+fn carried_usage_from_plan(plan: &AutoSwitchPlan) -> Option<CarriedUsage> {
+    match plan {
+        AutoSwitchPlan::Switch { usage, .. } => {
+            usage.as_deref().cloned().map(|info| CarriedUsage {
+                info,
+                observed_at: Instant::now(),
+            })
+        }
+        _ => None,
+    }
 }
 
 async fn prepare_login(account: StoredAccount) -> Result<PreparedAccountLogin> {
@@ -3772,6 +3817,7 @@ fn prepare_login_from_fresh_account(account: StoredAccount) -> Result<PreparedAc
         account_label,
         payload,
         current_snapshot,
+        carried_usage: None,
     })
 }
 
@@ -6020,6 +6066,7 @@ mod tests {
                 chatgpt_plan_type: Some("pro".to_string()),
             },
             current_snapshot,
+            carried_usage: None,
         }
     }
 
@@ -6098,6 +6145,34 @@ mod tests {
             result: receiver,
         });
         state.complete_usage_refresh(Ok(Ok(healthy_usage_for_tests())), Instant::now());
+        assert!(state.active_usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn switch_keeps_fresh_carried_usage_and_drops_stale_usage() {
+        let (background, _rx) = mpsc::channel(1);
+        let mut state = proxy_state(background);
+
+        state.app_server_account_id = Some("account-a".to_string());
+        state.pending_carried_usage = Some((
+            "account-b".to_string(),
+            super::CarriedUsage {
+                info: healthy_usage_for_tests(),
+                observed_at: Instant::now(),
+            },
+        ));
+        state.set_runtime_loaded_auth(runtime_loaded_auth("account-b"));
+        assert!(state.active_usage.is_some());
+
+        state.app_server_account_id = Some("account-a".to_string());
+        state.pending_carried_usage = Some((
+            "account-b".to_string(),
+            super::CarriedUsage {
+                info: healthy_usage_for_tests(),
+                observed_at: Instant::now() - tokio::time::Duration::from_secs(600),
+            },
+        ));
+        state.set_runtime_loaded_auth(runtime_loaded_auth("account-b"));
         assert!(state.active_usage.is_none());
     }
 

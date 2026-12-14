@@ -68,6 +68,8 @@ pub enum AutoSwitchPlan {
         from: Option<Box<StoredAccount>>,
         to: Box<StoredAccount>,
         reason: String,
+        /// Usage that selected `to`, so the proxy can gate turns before its own usage fetch lands.
+        usage: Option<Box<UsageInfo>>,
     },
 }
 
@@ -105,7 +107,9 @@ pub async fn commit_auto_switch_plan(
         AutoSwitchPlan::CurrentUnsupported { account, reason } => {
             Ok(AutoSwitchResult::CurrentUnsupported { account, reason })
         }
-        AutoSwitchPlan::Switch { from, to, reason } => {
+        AutoSwitchPlan::Switch {
+            from, to, reason, ..
+        } => {
             let switched = if allow_running {
                 switcher::switch_to_account_unchecked(&to.id).await?
             } else {
@@ -203,10 +207,15 @@ async fn plan_auto_switch(write_current_auth_on_refresh: bool) -> Result<AutoSwi
                         reason
                     }
                 };
+                let usage = evaluations
+                    .iter()
+                    .find(|evaluation| evaluation.account.id == selected_account.id)
+                    .map(|evaluation| Box::new(evaluation.usage.clone()));
                 return Ok(AutoSwitchPlan::Switch {
                     from: current.map(Box::new),
                     to: Box::new(selected_account.clone()),
                     reason: switch_reason,
+                    usage,
                 });
             }
             AccountSelectionDecision::KeepCurrent(account) => {
