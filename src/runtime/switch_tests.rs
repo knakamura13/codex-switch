@@ -60,6 +60,27 @@ pub(super) async fn socket_pair() -> (WsStream, ProxyClientStream) {
     )
 }
 
+/// Reads TUI messages until the reply for `id`, and checks that the reply refuses the turn as unknown usage.
+pub(super) async fn expect_turn_refused<S>(tui: &mut S, id: u64)
+where
+    S: futures_util::Stream<
+            Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    loop {
+        let message = receive(tui).await;
+        if message["id"].as_u64() == Some(id) {
+            assert!(
+                message["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("unknown")
+            );
+            return;
+        }
+    }
+}
+
 pub(super) async fn receive<S>(socket: &mut S) -> Value
 where
     S: futures_util::Stream<
@@ -366,7 +387,9 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
         send_json(&mut server, json!({"id":login["id"],"result":{}}))
             .await
             .unwrap();
-        assert_eq!(receive(&mut server).await["id"], 2);
+        // The switch cleared usage, so the held turn is refused until a fresh fetch.
+        expect_turn_refused(&mut tui, 2).await;
+        quiet(&mut server).await;
         assert_eq!(command(&commands, a).await, RuntimeLoginResult::Success);
         quiet(&mut tui).await; // Superseded login must not announce success.
     } else if case == Case::Reject {
@@ -401,7 +424,9 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
         } else {
             assert_eq!(warning["params"]["message"], "synthetic switch completed");
         }
-        assert_eq!(receive(&mut server).await["id"], 2);
+        // The switch cleared usage, so the held turn is refused until a fresh fetch.
+        expect_turn_refused(&mut tui, 2).await;
+        quiet(&mut server).await;
         assert_eq!(
             command(&commands, selected).await,
             RuntimeLoginResult::Success
@@ -427,6 +452,71 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
             quiet(&mut server).await; // No redundant login.
         }
     }
+    tui.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn turn_start_is_refused_while_usage_is_unknown() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // Runs in an isolated HOME so the credit override file cannot change the outcome.
+        let home = std::env::temp_dir().join(format!("codex-switch-proxy-test-{}", Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::switch_tests::turn_start_is_refused_while_usage_is_unknown",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &home)
+            .env("HOME", &home)
+            .env("CODEX_HOME", home.join(".codex"))
+            .env_remove("CODEX_SWITCH_HOME")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        assert!(
+            output.status.success(),
+            "isolated proxy test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let (mut tui, proxy_client) = socket_pair().await;
+    let (proxy_server, mut server) = socket_pair().await;
+    let (_commands, mut command_rx) = mpsc::channel(4);
+    let (background, _background_rx) = mpsc::channel(4);
+    let (runtime_auth, _) = watch::channel(RuntimeAuthState::new(Instant::now()));
+    let mut state = ProxyState::new(background, shared_runtime_auto_switch_coordinator(), runtime_auth);
+    // No usage fetch runs, so usage stays unknown.
+    state.usage_refresh_due_at = None;
+    let task = tokio::spawn(async move {
+        proxy_websockets(proxy_client, proxy_server, &mut state, &mut command_rx).await
+    });
+    send_json(&mut tui, json!({"method":"initialized"}))
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut server).await["method"], "initialized");
+    send_json(
+        &mut tui,
+        json!({"id":1,"method":"turn/start","params":{"threadId":"root"}}),
+    )
+    .await
+    .unwrap();
+    let reply = receive(&mut tui).await;
+    assert_eq!(reply["id"], 1);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown")
+    );
+    quiet(&mut server).await; // The refused turn never reaches the app-server.
     tui.close(None).await.unwrap();
     timeout(Duration::from_secs(3), task)
         .await

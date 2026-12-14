@@ -109,10 +109,12 @@ uses each account's `account/rateLimits/updated` notifications.
 
 Limits:
 
-- The guard fetches the active account's usage at startup and after every switch. Until that fetch
-  succeeds, usage is unknown and turns are refused. A failed fetch retries every 15 seconds. Use
+- The guard fetches the active account's usage at startup, after every switch, and every 60 seconds.
+  Until the first fetch succeeds, usage is unknown and turns are refused. A periodic fetch that
+  finds the account at 100% runs the same interrupt and switch as a notification. A failed fetch retries every 15 seconds. Use
   `codex-switch credits allow` to proceed while usage is unknown.
-- A turn that starts below 95% can cross 100% partway through. The interrupt then stops it.
+- A turn that starts below 95% can cross 100% partway through. The interrupt stops it only when
+  codex-switch sees the 100% reading, from a notification or the next periodic fetch.
 - Credit balances are not reported while credits are present, so the guard cannot measure spend.
 
 ## Diagnostics

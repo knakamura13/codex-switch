@@ -62,6 +62,8 @@ const CREDIT_GATE_PERCENT: f64 = 100.0 - DEFAULT_MIN_SAFE_HEADROOM;
 const CREDIT_GATE_MESSAGE: &str = "Quota for the active account is unknown or nearly used up. Wait for a replacement or a window reset, or run `codex-switch credits allow` to permit extra usage credits.";
 /// How long to wait before retrying a failed usage fetch for the active account.
 const USAGE_REFRESH_RETRY: Duration = Duration::from_secs(15);
+/// How often to refetch the active account's usage between rate-limit notifications.
+const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const AUTO_SWITCH_MAINTENANCE_MIN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const AUTO_SWITCH_MAINTENANCE_MAX_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const AUTO_SWITCH_SOFT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -2364,6 +2366,16 @@ async fn proxy_websockets(
         state.start_usage_refresh_if_due(Instant::now());
         while let Some(message) = state.turn_gate.pop_released() {
             if let Some(value) = message_json(&message)? {
+                // Held turns were queued during a switch. Usage may be exhausted by the time they release.
+                if is_turn_admission(&value) && state.credit_gate_refuses() {
+                    send_error_response(
+                        &mut client_write,
+                        value.get("id").cloned(),
+                        CREDIT_GATE_MESSAGE,
+                    )
+                    .await?;
+                    continue;
+                }
                 state.turn_gate.observe_client(&value);
             }
             app_server_write
@@ -2388,6 +2400,15 @@ async fn proxy_websockets(
                 }
             } => {
                 state.complete_usage_refresh(result, Instant::now());
+                // A periodic fetch can reveal exhaustion that no notification reported.
+                let hard_limit = state
+                    .active_usage
+                    .as_ref()
+                    .is_some_and(auto_switch::usage_requires_switch);
+                if hard_limit {
+                    interrupt_running_turns(&mut app_server_write, state).await?;
+                    let _ = state.queue_hard_auto_switch();
+                }
             }
             command = runtime_commands.recv(), if runtime_commands_open => {
                 match command {
@@ -3267,6 +3288,9 @@ async fn handle_app_server_proxy_message(
             .is_some_and(|id| state.interrupt_request_ids.remove(id))
         {
             should_forward = false;
+            if let Some(error) = value.get("error") {
+                tracing::warn!(target: "codex_switch", "turn/interrupt was rejected: {error}");
+            }
         }
         let internal_response = state.handle_internal_response(&value);
         if internal_response.handled {
@@ -3390,7 +3414,7 @@ impl ProxyState {
         match result {
             Ok(Ok(usage)) => {
                 self.active_usage = Some(usage);
-                self.usage_refresh_due_at = None;
+                self.usage_refresh_due_at = Some(now + USAGE_REFRESH_INTERVAL);
             }
             Ok(Err(err)) => {
                 tracing::warn!(target: "codex_switch", "active account usage fetch failed: {err:#}");
@@ -6038,9 +6062,13 @@ mod tests {
             account_id: "account-a".to_string(),
             result: receiver,
         });
-        state.complete_usage_refresh(Ok(Ok(healthy_usage_for_tests())), Instant::now());
+        let now = Instant::now();
+        state.complete_usage_refresh(Ok(Ok(healthy_usage_for_tests())), now);
         assert!(state.active_usage.is_some());
-        assert!(state.usage_refresh_due_at.is_none());
+        assert_eq!(
+            state.usage_refresh_due_at,
+            Some(now + super::USAGE_REFRESH_INTERVAL)
+        );
         assert!(state.usage_refresh.is_none());
     }
 

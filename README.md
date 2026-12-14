@@ -75,7 +75,7 @@ Use this walkthrough for one personal and one work ChatGPT account.
 Then:
 
 - At 95% on the active account, the next turn is refused and the TUI shows an error. A usable
-  replacement takes over if one exists. Otherwise, wait for the window to reset.
+  replacement is switched in by a background check if one exists. Otherwise, wait for the window to reset.
 - At 100%, a running turn is interrupted. Send the request again after the switch.
 - To use credits for one stretch of work, run `codex-switch credits allow`. Run
   `codex-switch credits block` when you finish. The setting applies to every running session until
@@ -132,7 +132,7 @@ This fork keeps extra usage credits unused by default. Under `run`:
 
 The override is a flag file at `~/.codex-switch/allow-credits`, read on each request. It stays
 on until you block it. The balance is not reported while credits are present, so overage size is
-not measured. At startup and after each account switch, the guard fetches the active account's usage.
+not measured. At startup, after each account switch, and every 60 seconds, the guard fetches the active account's usage.
 While that usage is unknown, turns are refused. A failed fetch retries every 15 seconds.
 
 ## Documentation
