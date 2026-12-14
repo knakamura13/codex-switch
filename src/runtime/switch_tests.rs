@@ -492,7 +492,11 @@ async fn turn_start_is_refused_while_usage_is_unknown() {
     let (_commands, mut command_rx) = mpsc::channel(4);
     let (background, _background_rx) = mpsc::channel(4);
     let (runtime_auth, _) = watch::channel(RuntimeAuthState::new(Instant::now()));
-    let mut state = ProxyState::new(background, shared_runtime_auto_switch_coordinator(), runtime_auth);
+    let mut state = ProxyState::new(
+        background,
+        shared_runtime_auto_switch_coordinator(),
+        runtime_auth,
+    );
     // No usage fetch runs, so usage stays unknown.
     state.usage_refresh_due_at = None;
     let task = tokio::spawn(async move {

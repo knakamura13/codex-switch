@@ -7,6 +7,7 @@ use futures_util::stream::{self, StreamExt};
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
+use tokio::time::Instant;
 
 use crate::codex_http;
 use crate::store;
@@ -38,6 +39,8 @@ pub struct AccountUsageFetch {
     pub index: usize,
     pub account_id: String,
     pub result: std::result::Result<UsageInfo, String>,
+    /// When this fetch finished. Carried usage ages from here, not from when a switch commits.
+    pub observed_at: Instant,
 }
 
 impl AccountUsageFetch {
@@ -165,6 +168,7 @@ async fn collect_indexed_account_usage(
                 index,
                 account_id: account.id.clone(),
                 result: Ok(UsageInfo::unsupported(account.id.clone())),
+                observed_at: Instant::now(),
             }),
             AuthData::ChatGPT { .. } => oauth_accounts.push((index, account)),
         }
@@ -244,10 +248,12 @@ where
         let fetch = fetch.clone();
         async move {
             let result = fetch(account).await;
+            let observed_at = Instant::now();
             AccountUsageFetch {
                 index,
                 account_id,
                 result,
+                observed_at,
             }
         }
     }))
@@ -601,6 +607,7 @@ fn fetch_result_for_client_build_error(
         index,
         account_id: account.id.clone(),
         result,
+        observed_at: Instant::now(),
     }
 }
 

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use anyhow::{Context, Result};
+use tokio::time::Instant;
 
 use crate::account_selector::{
     self, AccountSelectionDecision, AccountUsageCandidate, SelectionConfig, SelectionContext,
@@ -54,6 +55,13 @@ pub enum AutoSwitchResult {
     },
 }
 
+/// Usage for one account, with the time its fetch finished.
+#[derive(Debug, Clone)]
+pub struct ObservedUsage {
+    pub info: UsageInfo,
+    pub observed_at: Instant,
+}
+
 #[derive(Debug)]
 pub enum AutoSwitchPlan {
     CurrentKept {
@@ -69,7 +77,7 @@ pub enum AutoSwitchPlan {
         to: Box<StoredAccount>,
         reason: String,
         /// Usage that selected `to`, so the proxy can gate turns before its own usage fetch lands.
-        usage: Option<Box<UsageInfo>>,
+        usage: Option<Box<ObservedUsage>>,
     },
 }
 
@@ -155,8 +163,9 @@ async fn plan_auto_switch(write_current_auth_on_refresh: bool) -> Result<AutoSwi
         let info = get_account_usage_for_plan(account, write_current_auth_on_refresh)
             .await
             .with_context(|| format!("Failed to get usage for {}", account.name))?;
+        let observed_at = Instant::now();
 
-        match apply_current_usage_result(account, index, info, &mut evaluations)? {
+        match apply_current_usage_result(account, index, info, observed_at, &mut evaluations)? {
             CurrentUsageOutcome::Terminal(result) => return Ok(result),
             CurrentUsageOutcome::Continue(decision) => {
                 if let Some(plan) = current_disabled_usable_plan(account, &decision) {
@@ -210,7 +219,12 @@ async fn plan_auto_switch(write_current_auth_on_refresh: bool) -> Result<AutoSwi
                 let usage = evaluations
                     .iter()
                     .find(|evaluation| evaluation.account.id == selected_account.id)
-                    .map(|evaluation| Box::new(evaluation.usage.clone()));
+                    .map(|evaluation| {
+                        Box::new(ObservedUsage {
+                            info: evaluation.usage.clone(),
+                            observed_at: evaluation.observed_at,
+                        })
+                    });
                 return Ok(AutoSwitchPlan::Switch {
                     from: current.map(Box::new),
                     to: Box::new(selected_account.clone()),
@@ -289,6 +303,7 @@ fn apply_current_usage_result(
     account: &StoredAccount,
     index: usize,
     info: UsageInfo,
+    observed_at: Instant,
     evaluations: &mut [Option<AccountUsageEvaluation>],
 ) -> Result<CurrentUsageOutcome> {
     let decision = assess_usage(&info);
@@ -316,6 +331,7 @@ fn apply_current_usage_result(
     *slot = Some(AccountUsageEvaluation {
         account: account.clone(),
         usage: info,
+        observed_at,
         decision: decision.clone(),
     });
     Ok(CurrentUsageOutcome::Continue(decision))
@@ -343,6 +359,7 @@ fn apply_replacement_usage_results(
             continue;
         };
 
+        let observed_at = result.observed_at;
         let info = match result.result {
             Ok(info) => info,
             Err(err) => {
@@ -363,6 +380,7 @@ fn apply_replacement_usage_results(
             *slot = Some(AccountUsageEvaluation {
                 account: account.clone(),
                 usage: info,
+                observed_at,
                 decision,
             });
         } else {
@@ -399,6 +417,7 @@ fn select_usable_account_by_policy<'a>(
 struct AccountUsageEvaluation {
     account: StoredAccount,
     usage: UsageInfo,
+    observed_at: Instant,
     decision: UsageDecision,
 }
 
@@ -513,6 +532,7 @@ fn additional_windows(limit: &UsageLimitInfo) -> impl Iterator<Item = (String, O
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use tokio::time::{Duration, Instant};
 
     use super::{
         AccountUsageEvaluation, AutoSwitchPlan, CurrentUsageOutcome, NoUsableReplacement,
@@ -674,11 +694,13 @@ mod tests {
         let soon_reset = chatgpt_account("soon-reset");
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: active,
                 usage: usage_info_with_limits("active", 20.0, 20.0, 500, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: soon_reset,
                 usage: usage_info_with_limits("soon-reset", 95.0, 20.0, 10, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
@@ -700,6 +722,7 @@ mod tests {
         let weekly_window_seconds = 10_080 * 60;
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: active,
                 usage: usage_info_with_limits(
                     "active",
@@ -711,6 +734,7 @@ mod tests {
                 decision: UsageDecision::Usable("usage is available".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: zero,
                 usage: usage_info_with_limits(
                     "zero",
@@ -735,11 +759,13 @@ mod tests {
         let second = chatgpt_account("second");
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: first,
                 usage: usage_info_with_limits("first", 50.0, 50.0, 500, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: second,
                 usage: usage_info_with_limits("second", 50.0, 50.0, 500, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
@@ -758,11 +784,13 @@ mod tests {
         let over_limit = chatgpt_account("over-limit");
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: active,
                 usage: usage_info_with_limits("active", 20.0, 20.0, 500, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: over_limit,
                 usage: usage_info_with_limits("over-limit", 100.0, 20.0, 10, 1_000),
                 decision: UsageDecision::Unavailable("5-hour usage is 100.0%".to_string()),
@@ -781,11 +809,13 @@ mod tests {
         let weekly_only = chatgpt_account("weekly-only");
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: five_hour_only,
                 usage: usage_info_with_single_limit("five-hour-only", 20.0, 300, 500),
                 decision: UsageDecision::Usable("usage is available".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: weekly_only,
                 usage: usage_info_with_single_limit("weekly-only", 20.0, 10_080, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
@@ -807,11 +837,13 @@ mod tests {
         let replacement = chatgpt_account("replacement");
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: current,
                 usage: usage_info_with_single_limit("current", 100.0, 300, 10),
                 decision: UsageDecision::Unavailable("5-hour usage is 100.0%".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: replacement,
                 usage: usage_info_with_single_limit("replacement", 20.0, 10_080, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
@@ -831,11 +863,13 @@ mod tests {
         disabled.auto_switch_disabled = true;
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: active,
                 usage: usage_info_with_limits("active", 95.0, 20.0, 10, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: disabled,
                 usage: usage_info_with_limits("disabled", 10.0, 10.0, 500, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
@@ -855,11 +889,13 @@ mod tests {
         let replacement = chatgpt_account("replacement");
         let evaluations = vec![
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: current,
                 usage: usage_info_with_limits("current", 100.0, 20.0, 10, 1_000),
                 decision: UsageDecision::Unavailable("5-hour usage is 100.0%".to_string()),
             },
             AccountUsageEvaluation {
+                observed_at: Instant::now(),
                 account: replacement,
                 usage: usage_info_with_limits("replacement", 10.0, 10.0, 500, 1_000),
                 decision: UsageDecision::Usable("usage is available".to_string()),
@@ -917,6 +953,7 @@ mod tests {
             &current,
             0,
             UsageInfo::unsupported(current.id.clone()),
+            Instant::now(),
             &mut evaluations,
         )
         .expect("current unsupported usage should be handled");
@@ -943,6 +980,7 @@ mod tests {
             &current,
             0,
             UsageInfo::error(current.id.clone(), "parse failed".to_string()),
+            Instant::now(),
             &mut evaluations,
         )
         .expect_err("current usage error should be fatal");
@@ -963,6 +1001,7 @@ mod tests {
             &current,
             0,
             usage_info_with_limits("current", 20.0, 20.0, 500, 1_000),
+            Instant::now(),
             &mut evaluations,
         )
         .expect("current usable usage should continue");
@@ -1010,6 +1049,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["first", "second"]
         );
+    }
+
+    #[test]
+    fn replacement_evaluation_keeps_the_time_its_fetch_finished() {
+        let accounts = vec![chatgpt_account("replacement")];
+        let mut evaluations = empty_evaluation_slots(accounts.len());
+        let mut skipped = Vec::new();
+        let fetched_at = Instant::now() - Duration::from_secs(5);
+        let fetch = AccountUsageFetch {
+            observed_at: fetched_at,
+            ..usage_fetch(
+                0,
+                "replacement",
+                Ok(usage_info_with_limits(
+                    "replacement",
+                    20.0,
+                    20.0,
+                    500,
+                    1_000,
+                )),
+            )
+        };
+
+        apply_replacement_usage_results(&accounts, vec![fetch], &mut evaluations, &mut skipped);
+
+        let evaluation = evaluations[0]
+            .as_ref()
+            .expect("replacement usage should be evaluated");
+        assert_eq!(evaluation.observed_at, fetched_at);
     }
 
     #[test]
@@ -1128,6 +1196,7 @@ mod tests {
             index,
             account_id: account_id.to_string(),
             result,
+            observed_at: Instant::now(),
         }
     }
 }

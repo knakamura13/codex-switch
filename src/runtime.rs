@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::account_selector::{self, DEFAULT_MIN_SAFE_HEADROOM, SelectionConfig};
 use crate::auth_json;
-use crate::auto_switch::{self, AutoSwitchPlan, AutoSwitchResult};
+use crate::auto_switch::{self, AutoSwitchPlan, AutoSwitchResult, ObservedUsage};
 use crate::codex_http;
 use crate::redaction::redact_known_secrets;
 use crate::runtime_log as runtime_logging;
@@ -2510,7 +2510,7 @@ struct ProxyState {
     /// A usage fetch running in the background, if any.
     usage_refresh: Option<UsageRefresh>,
     /// Usage carried by the login that was last sent, keyed by the account it logs in to.
-    pending_carried_usage: Option<(String, CarriedUsage)>,
+    pending_carried_usage: Option<(String, ObservedUsage)>,
     /// Request ids of `turn/interrupt` calls the proxy sent. Their responses are not forwarded.
     interrupt_request_ids: HashSet<String>,
 }
@@ -3774,30 +3774,18 @@ struct PreparedAccountLogin {
     payload: ExternalAuthPayload,
     current_snapshot: Option<CurrentAccountSnapshot>,
     /// Usage that selected this account in an auto-switch, if the switch carries one.
-    carried_usage: Option<CarriedUsage>,
+    carried_usage: Option<ObservedUsage>,
 }
 
-/// Usage for an account, with the time it was observed.
-#[derive(Debug, Clone)]
-struct CarriedUsage {
-    info: UsageInfo,
-    observed_at: Instant,
-}
-
-/// A carried reading older than this is not trusted to gate turns.
-fn fresh_carried_usage(carried: CarriedUsage) -> Option<UsageInfo> {
+/// A carried reading older than this is not trusted to gate turns, measured from its fetch time.
+fn fresh_carried_usage(carried: ObservedUsage) -> Option<UsageInfo> {
     (carried.observed_at.elapsed() <= USAGE_REFRESH_INTERVAL).then_some(carried.info)
 }
 
-/// The usage that selected a switch's target account, taken before the plan is committed.
-fn carried_usage_from_plan(plan: &AutoSwitchPlan) -> Option<CarriedUsage> {
+/// The usage that selected a switch's target account. Its age is the age of the fetch that read it.
+fn carried_usage_from_plan(plan: &AutoSwitchPlan) -> Option<ObservedUsage> {
     match plan {
-        AutoSwitchPlan::Switch { usage, .. } => {
-            usage.as_deref().cloned().map(|info| CarriedUsage {
-                info,
-                observed_at: Instant::now(),
-            })
-        }
+        AutoSwitchPlan::Switch { usage, .. } => usage.as_deref().cloned(),
         _ => None,
     }
 }
@@ -4024,8 +4012,6 @@ mod tests {
         ActiveAccountReconcileState, AutoSwitchLoginMode, AutoSwitchResult,
         BackgroundAutoSwitchQueueStatus, BackgroundRuntimeRequest, CurrentAccountSnapshot,
         ExternalAuthPayload, LEGACY_RUNTIME_TOKEN_GRACE_PERIOD, LEGACY_RUNTIME_TOKEN_PREFIX,
-        credit_gate_refuses_usage, healthy_usage_for_tests, is_turn_admission,
-        rate_limit_notification_usage,
         LegacyRuntimeTokenCleanup, PendingInternalRequest, PendingLoginStatus,
         PreparedAccountLogin, ProxyState, RUNTIME_WEBSOCKET_MAX_FRAME_SIZE,
         RUNTIME_WEBSOCKET_MAX_MESSAGE_SIZE, RateLimitAutoSwitchTrigger, RuntimeAuthState,
@@ -4034,18 +4020,20 @@ mod tests {
         RuntimeLoginSuccessNotification, TOKEN_PREWARM_IDLE_AFTER, TokenPrewarmAttemptResult,
         TokenPrewarmDecision, app_server_command, classify_rate_limit_notification,
         classify_runtime_login_error, cleanup_legacy_runtime_token_files,
-        codex_args_with_default_cwd, current_account_auth_marker,
+        codex_args_with_default_cwd, credit_gate_refuses_usage, current_account_auth_marker,
         current_account_has_newer_access_token, current_account_snapshot_for_account,
         duration_until_utc, enable_experimental_api_capability,
         enable_experimental_api_capability_for_message, external_auth_payload_from_fresh_account,
         finish_background_auto_switch, format_auto_switch_result_for_log,
-        format_codex_args_summary_for_log, has_cwd_arg, initial_auto_switch_nonfatal_reason,
-        initialize_app_server_request, is_legacy_runtime_token_file_name,
-        prewarm_snapshot_for_matching_auth, queue_background_auto_switch, queue_hard_auto_switch,
-        random_duration_between, redact_runtime_log_message, runtime_auth_json_switch_notification,
-        runtime_auto_switch_success_notification, runtime_chatgpt_account_matches,
-        runtime_client_notification_value, runtime_login_success_client_notification,
-        runtime_websocket_config, sanitize_startup_log_message, select_current_kept_login_account,
+        format_codex_args_summary_for_log, has_cwd_arg, healthy_usage_for_tests,
+        initial_auto_switch_nonfatal_reason, initialize_app_server_request,
+        is_legacy_runtime_token_file_name, is_turn_admission, prewarm_snapshot_for_matching_auth,
+        queue_background_auto_switch, queue_hard_auto_switch, random_duration_between,
+        rate_limit_notification_usage, redact_runtime_log_message,
+        runtime_auth_json_switch_notification, runtime_auto_switch_success_notification,
+        runtime_chatgpt_account_matches, runtime_client_notification_value,
+        runtime_login_success_client_notification, runtime_websocket_config,
+        sanitize_startup_log_message, select_current_kept_login_account,
         shared_runtime_auto_switch_coordinator, token_prewarm_attempt_result_for_login_result,
         token_prewarm_decision, token_prewarm_is_suppressed, try_send_background_runtime_command,
         usage_limit_error_requires_switch, validate_remote_capable_codex_args,
@@ -6131,7 +6119,10 @@ mod tests {
         let now = Instant::now();
         state.complete_usage_refresh(Ok(Err(anyhow::anyhow!("usage API unreachable"))), now);
         assert!(state.active_usage.is_none());
-        assert_eq!(state.usage_refresh_due_at, Some(now + super::USAGE_REFRESH_RETRY));
+        assert_eq!(
+            state.usage_refresh_due_at,
+            Some(now + super::USAGE_REFRESH_RETRY)
+        );
     }
 
     #[tokio::test]
@@ -6148,6 +6139,25 @@ mod tests {
         assert!(state.active_usage.is_none());
     }
 
+    #[test]
+    fn carried_usage_ages_from_its_fetch_not_from_the_switch_commit() {
+        let fetched_long_ago = Instant::now() - tokio::time::Duration::from_secs(600);
+        let plan = crate::auto_switch::AutoSwitchPlan::Switch {
+            from: None,
+            to: Box::new(chatgpt_account("account-b")),
+            reason: "test".to_string(),
+            usage: Some(Box::new(super::ObservedUsage {
+                info: healthy_usage_for_tests(),
+                observed_at: fetched_long_ago,
+            })),
+        };
+
+        let carried = super::carried_usage_from_plan(&plan).expect("switch carries usage");
+
+        assert_eq!(carried.observed_at, fetched_long_ago);
+        assert!(super::fresh_carried_usage(carried).is_none());
+    }
+
     #[tokio::test]
     async fn switch_keeps_fresh_carried_usage_and_drops_stale_usage() {
         let (background, _rx) = mpsc::channel(1);
@@ -6156,7 +6166,7 @@ mod tests {
         state.app_server_account_id = Some("account-a".to_string());
         state.pending_carried_usage = Some((
             "account-b".to_string(),
-            super::CarriedUsage {
+            super::ObservedUsage {
                 info: healthy_usage_for_tests(),
                 observed_at: Instant::now(),
             },
@@ -6167,7 +6177,7 @@ mod tests {
         state.app_server_account_id = Some("account-a".to_string());
         state.pending_carried_usage = Some((
             "account-b".to_string(),
-            super::CarriedUsage {
+            super::ObservedUsage {
                 info: healthy_usage_for_tests(),
                 observed_at: Instant::now() - tokio::time::Duration::from_secs(600),
             },
@@ -6183,7 +6193,7 @@ mod tests {
         state.app_server_account_id = Some("account-a".to_string());
         state.pending_carried_usage = Some((
             "account-c".to_string(),
-            super::CarriedUsage {
+            super::ObservedUsage {
                 info: healthy_usage_for_tests(),
                 observed_at: Instant::now(),
             },
@@ -6205,7 +6215,7 @@ mod tests {
         .expect("hot usage fixture parses");
         state.pending_carried_usage = Some((
             "account-b".to_string(),
-            super::CarriedUsage {
+            super::ObservedUsage {
                 info: hot,
                 observed_at: Instant::now(),
             },
@@ -6453,7 +6463,11 @@ mod tests {
     fn turn_admission_covers_start_and_steer_only() {
         assert!(is_turn_admission(&json!({"id": 1, "method": "turn/start"})));
         assert!(is_turn_admission(&json!({"id": 2, "method": "turn/steer"})));
-        assert!(!is_turn_admission(&json!({"id": 3, "method": "turn/interrupt"})));
-        assert!(!is_turn_admission(&json!({"id": 4, "method": "thread/read"})));
+        assert!(!is_turn_admission(
+            &json!({"id": 3, "method": "turn/interrupt"})
+        ));
+        assert!(!is_turn_admission(
+            &json!({"id": 4, "method": "thread/read"})
+        ));
     }
 }
