@@ -1,0 +1,22 @@
+#!/bin/sh
+# Lets T3 Code use codex-switch as its Codex binary.
+#
+# T3 Code runs `<binary> --version` and `<binary> app-server --help` as probes, then starts
+# `<binary> app-server <args>`. The probes go to the real codex. The app-server goes through
+# codex-switch, so the extra-usage credit guard and account auto-switch apply to T3 turns.
+set -eu
+
+case "${1:-}" in
+  --version)
+    exec codex --version
+    ;;
+  app-server)
+    if [ "${2:-}" = "--help" ]; then
+      exec codex app-server --help
+    fi
+    exec codex-switch "$@"
+    ;;
+  *)
+    exec codex "$@"
+    ;;
+esac

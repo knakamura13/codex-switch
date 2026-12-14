@@ -79,6 +79,22 @@ pub enum Command {
         #[arg(value_name = "CODEX_ARGS", num_args = 0.., last = true, allow_hyphen_values = true)]
         codex_args: Vec<String>,
     },
+    /// Serve the Codex app-server protocol on stdin and stdout, with runtime auto-switching.
+    ///
+    /// Point T3 Code's Codex binary at `scripts/codex-switch-for-t3` to use this command.
+    AppServer {
+        /// Codex executable to launch.
+        #[arg(long, default_value = "codex")]
+        codex_bin: String,
+        /// Arguments forwarded to `codex app-server`, in the order given.
+        #[arg(
+            value_name = "APP_SERVER_ARGS",
+            num_args = 0..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        app_server_args: Vec<String>,
+    },
     /// Update the current codex-switch installation.
     Update {
         /// Only check whether an update is available.
@@ -252,6 +268,32 @@ mod tests {
         };
 
         assert_eq!(codex_args, ["--model", "gpt-5"]);
+    }
+
+    #[test]
+    fn app_server_forwards_config_args_as_t3_code_passes_them() {
+        let cli = Cli::try_parse_from([
+            "codex-switch",
+            "app-server",
+            "-c",
+            "thread_unload_delay_secs=0",
+            "--strict-config",
+        ])
+        .expect("app-server arguments from T3 Code should parse");
+
+        let Command::AppServer {
+            codex_bin,
+            app_server_args,
+        } = cli.command
+        else {
+            panic!("expected app-server command");
+        };
+
+        assert_eq!(codex_bin, "codex");
+        assert_eq!(
+            app_server_args,
+            ["-c", "thread_unload_delay_secs=0", "--strict-config"]
+        );
     }
 
     #[test]

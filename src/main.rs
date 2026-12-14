@@ -160,6 +160,12 @@ async fn run() -> Result<()> {
                 std::process::exit(status.code().unwrap_or(1));
             }
         }
+        Command::AppServer {
+            codex_bin,
+            app_server_args,
+        } => {
+            runtime::run_app_server_bridge(codex_bin, app_server_args).await?;
+        }
         Command::Update { check, version } => {
             let outcome = update::update(update::UpdateOptions { check, version }).await?;
             print_update_outcome(outcome);

@@ -81,6 +81,20 @@ Then:
   `codex-switch credits block` when you finish. The setting applies to every running session until
   you block it.
 
+## T3 Code
+
+T3 Code starts its own `codex app-server` and reads `~/.codex/auth.json`, so it bypasses
+`codex-switch run`. To route T3 turns through the credit guard and auto-switch:
+
+1. Install codex-switch from this checkout, as in the quick start.
+2. Set T3 Code's Codex `binaryPath` to `scripts/codex-switch-for-t3` in this repository. The
+   script answers T3's `--version` and `app-server --help` probes with the real `codex`, and sends
+   `app-server` to `codex-switch app-server`.
+3. Restart T3 Code so it starts a new app-server.
+
+`codex-switch app-server` serves the JSON-RPC protocol on stdin and stdout. It runs the same proxy,
+guard, and switching as `codex-switch run`. It exits when T3 closes stdin.
+
 ## Highlights
 
 - Store and manage multiple Codex accounts locally.

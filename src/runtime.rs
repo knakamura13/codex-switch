@@ -16,6 +16,7 @@ use rand::RngExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -235,226 +236,377 @@ pub async fn run_codex(codex_bin: String, codex_args: Vec<String>) -> Result<Exi
     let current_dir = std::env::current_dir().context("Failed to read current directory")?;
     let codex_args_summary = format_codex_args_summary_for_log(&codex_args);
     let codex_args = codex_args_with_default_cwd(&codex_args, &current_dir);
-    let runtime_log = runtime_logging::init_runtime_tracing()?;
-    startup_log(format_args!(
-        "runtime log: {}",
-        runtime_log.path().display()
-    ));
-    startup_log(format_args!(
-        "run start: codex-bin={codex_bin}, args={}",
-        codex_args_summary
-    ));
-    startup_log(format_args!(
-        "codex-switch version: {}",
-        env!("CARGO_PKG_VERSION")
-    ));
-    startup_log(format_args!(
-        "codex version: {}",
-        codex_http::detected_codex_version().unwrap_or_else(|| "unknown".to_string())
-    ));
-    cleanup_legacy_runtime_tokens_at_startup();
+    let mut stack = RuntimeStack::start(
+        &codex_bin,
+        &[],
+        &format!("run start: codex-bin={codex_bin}, args={codex_args_summary}"),
+    )
+    .await?;
 
     let stage_start = Instant::now();
-    startup_log("initial auto-switch: start");
-    let initial = match auto_switch::auto_switch_allow_running().await {
-        Ok(initial) => {
-            startup_log(format_args!(
-                "initial auto-switch: done in {} ({})",
-                format_elapsed(stage_start.elapsed()),
-                format_auto_switch_result_for_log(&initial)
-            ));
-            Some(initial)
-        }
-        Err(err) => {
-            if let Some(reason) = initial_auto_switch_nonfatal_reason(&err) {
+    startup_log(format_args!(
+        "codex tui: spawn start with proxy {}",
+        stack.proxy_url
+    ));
+    stack.runtime_log.disable_stderr();
+    let mut codex_child =
+        match spawn_remote_codex(&codex_bin, &codex_args, &stack.proxy_url, &stack.token)
+            .context("Failed to start codex")
+        {
+            Ok(child) => {
                 startup_log(format_args!(
-                    "initial auto-switch: no usable replacement in {}; continuing without switch: {reason}",
+                    "codex tui: spawned pid={} in {}; handing terminal to codex",
+                    child_pid_for_log(&child),
                     format_elapsed(stage_start.elapsed())
                 ));
-                None
-            } else {
-                startup_log(format_args!(
-                    "initial auto-switch: failed in {}: {err:#}",
-                    format_elapsed(stage_start.elapsed())
-                ));
-                return Err(err).context("Initial account auto-switch failed");
+                child
             }
-        }
-    };
-    if let Some(AutoSwitchResult::CurrentUnsupported { reason, .. }) = initial {
-        startup_log(format_args!(
-            "initial auto-switch: current account unsupported: {reason}"
-        ));
-        anyhow::bail!("current account does not support runtime auto-switch: {reason}");
-    }
+            Err(err) => {
+                stack.runtime_log.enable_stderr();
+                startup_log(format_args!(
+                    "codex tui: spawn failed in {}: {err:#}",
+                    format_elapsed(stage_start.elapsed())
+                ));
+                stack.stop().await;
+                return Err(err);
+            }
+        };
 
-    let port = reserve_local_port()?;
-    let app_server_url = format!("ws://127.0.0.1:{port}");
-    let token = websocket_token();
-    let token_sha256 = websocket_token_sha256(&token);
-
-    let stage_start = Instant::now();
-    startup_log(format_args!("app-server: spawn start ({app_server_url})"));
-    let mut app_server = match spawn_app_server(&codex_bin, &app_server_url, &token_sha256) {
-        Ok(app_server) => {
-            startup_log(format_args!(
-                "app-server: spawned pid={} in {}",
-                child_pid_for_log(&app_server),
-                format_elapsed(stage_start.elapsed())
-            ));
-            app_server
-        }
-        Err(err) => {
-            startup_log(format_args!(
-                "app-server: spawn failed in {}: {err:#}",
-                format_elapsed(stage_start.elapsed())
-            ));
-            return Err(err);
-        }
-    };
-    let stage_start = Instant::now();
-    startup_log("app-server: waiting for ready probe");
-    if let Err(err) = wait_for_app_server_ready(&app_server_url, &token, &mut app_server).await {
-        startup_log(format_args!(
-            "app-server: ready probe failed in {}: {err:#}",
-            format_elapsed(stage_start.elapsed())
-        ));
-        shutdown_child(&mut app_server).await;
-        return Err(err);
-    }
-    startup_log(format_args!(
-        "app-server: ready in {}",
-        format_elapsed(stage_start.elapsed())
-    ));
-
-    let stage_start = Instant::now();
-    startup_log("proxy: bind start");
-    let (proxy_listener, proxy_url) = match bind_proxy_listener().await {
-        Ok(listener) => {
-            startup_log(format_args!(
-                "proxy: listening at {} in {}",
-                listener.1,
-                format_elapsed(stage_start.elapsed())
-            ));
-            listener
-        }
-        Err(err) => {
-            startup_log(format_args!(
-                "proxy: bind failed in {}: {err:#}",
-                format_elapsed(stage_start.elapsed())
-            ));
-            shutdown_child(&mut app_server).await;
-            return Err(err);
-        }
-    };
-    let (runtime_command_tx, runtime_command_rx) = mpsc::channel(RUNTIME_COMMAND_BUFFER);
-    let (background_runtime_tx, background_runtime_rx) =
-        mpsc::channel(BACKGROUND_RUNTIME_REQUEST_BUFFER);
-    let runtime_auto_switch_coordinator = shared_runtime_auto_switch_coordinator();
-    let (maintenance_shutdown_tx, maintenance_shutdown_rx) = watch::channel(false);
-    let (runtime_auth_tx, runtime_auth_rx) = watch::channel(RuntimeAuthState::new(Instant::now()));
-    let background_runtime_task = tokio::spawn(run_background_runtime_worker(
-        background_runtime_rx,
-        runtime_command_tx.clone(),
-        runtime_auto_switch_coordinator.clone(),
-        maintenance_shutdown_rx.clone(),
-    ));
-    let maintenance_task = tokio::spawn(run_auto_switch_maintenance(
-        background_runtime_tx.clone(),
-        runtime_auto_switch_coordinator.clone(),
-        maintenance_shutdown_rx.clone(),
-    ));
-    let current_account_reconcile_task = tokio::spawn(run_current_account_reconciler(
-        runtime_command_tx.clone(),
-        maintenance_shutdown_rx.clone(),
-    ));
-    let token_prewarm_task = tokio::spawn(run_token_prewarm_maintenance(
-        runtime_auth_rx,
-        runtime_command_tx.clone(),
-        maintenance_shutdown_rx,
-    ));
-    let mut proxy_task = tokio::spawn(run_websocket_proxy(
-        proxy_listener,
-        app_server_url.clone(),
-        token.clone(),
-        background_runtime_tx,
-        runtime_auto_switch_coordinator,
-        runtime_auth_tx,
-        runtime_command_rx,
-    ));
-
-    let stage_start = Instant::now();
-    startup_log(format_args!(
-        "codex tui: spawn start with proxy {proxy_url}"
-    ));
-    runtime_log.disable_stderr();
-    let mut codex_child = match spawn_remote_codex(&codex_bin, &codex_args, &proxy_url, &token)
-        .context("Failed to start codex")
-    {
-        Ok(child) => {
-            startup_log(format_args!(
-                "codex tui: spawned pid={} in {}; handing terminal to codex",
-                child_pid_for_log(&child),
-                format_elapsed(stage_start.elapsed())
-            ));
-            child
-        }
-        Err(err) => {
-            runtime_log.enable_stderr();
-            startup_log(format_args!(
-                "codex tui: spawn failed in {}: {err:#}",
-                format_elapsed(stage_start.elapsed())
-            ));
-            proxy_task.abort();
-            let _ = proxy_task.await;
-            stop_runtime_background_tasks(
-                maintenance_shutdown_tx,
-                background_runtime_task,
-                maintenance_task,
-                current_account_reconcile_task,
-                token_prewarm_task,
-            )
-            .await;
-            shutdown_child(&mut app_server).await;
-            return Err(err);
-        }
-    };
-
-    let mut proxy_task_completed = false;
     let status = tokio::select! {
         status = codex_child.wait() => status.context("Failed to wait for codex"),
-        proxy_result = &mut proxy_task => {
-            proxy_task_completed = true;
-            match proxy_result {
-                Ok(Ok(())) => codex_child.wait().await.context("Failed to wait for codex"),
-                Ok(Err(err)) => {
-                    shutdown_child(&mut codex_child).await;
-                    Err(err).context("Codex websocket proxy failed")
-                }
-                Err(err) => {
-                    shutdown_child(&mut codex_child).await;
-                    Err(anyhow::anyhow!("Codex websocket proxy task failed: {err}"))
-                }
+        proxy_result = &mut stack.proxy_task => match proxy_result {
+            Ok(Ok(())) => codex_child.wait().await.context("Failed to wait for codex"),
+            Ok(Err(err)) => {
+                shutdown_child(&mut codex_child).await;
+                Err(err).context("Codex websocket proxy failed")
+            }
+            Err(err) => {
+                shutdown_child(&mut codex_child).await;
+                Err(anyhow::anyhow!("Codex websocket proxy task failed: {err}"))
             }
         }
     };
-    runtime_log.enable_stderr();
-
-    if !proxy_task_completed {
-        proxy_task.abort();
-        let _ = proxy_task.await;
-    }
-    stop_runtime_background_tasks(
-        maintenance_shutdown_tx,
-        background_runtime_task,
-        maintenance_task,
-        current_account_reconcile_task,
-        token_prewarm_task,
-    )
-    .await;
-    shutdown_child(&mut app_server).await;
+    stack.runtime_log.enable_stderr();
+    stack.stop().await;
 
     status
+}
+
+/// Serves the Codex app-server protocol on stdin and stdout, routed through the proxy.
+///
+/// T3 Code starts its Codex binary this way. Each stdin line is one JSON-RPC message, and each
+/// proxy message is written back as one stdout line.
+pub async fn run_app_server_bridge(codex_bin: String, app_server_args: Vec<String>) -> Result<()> {
+    codex_http::set_codex_bin_for_user_agent(codex_bin.clone());
+    let mut stack = RuntimeStack::start(
+        &codex_bin,
+        &app_server_args,
+        &format!("app-server bridge start: codex-bin={codex_bin}"),
+    )
+    .await?;
+
+    let result =
+        pump_stdio_through_proxy(&stack.proxy_url, &stack.token, &mut stack.proxy_task).await;
+    stack.stop().await;
+    result
+}
+
+/// How long the bridge waits for responses to pending requests after stdin closes, with no traffic.
+const BRIDGE_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn pump_stdio_through_proxy(
+    proxy_url: &str,
+    token: &str,
+    proxy_task: &mut JoinHandle<Result<()>>,
+) -> Result<()> {
+    let websocket = connect_app_server_websocket(proxy_url, token).await?;
+    let (mut websocket_tx, mut websocket_rx) = websocket.split();
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    let mut stdin_open = true;
+    let mut pending_request_ids = HashSet::new();
+
+    loop {
+        // A client that closes stdin after its last request still gets that response.
+        if !stdin_open && pending_request_ids.is_empty() {
+            return Ok(());
+        }
+
+        tokio::select! {
+            line = stdin_lines.next_line(), if stdin_open => {
+                let Some(line) = line.context("Failed to read app-server request from stdin")? else {
+                    stdin_open = false;
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                track_client_request(&line, &mut pending_request_ids);
+                websocket_tx
+                    .send(Message::Text(line.into()))
+                    .await
+                    .context("Failed to send app-server request to the proxy")?;
+            }
+            message = websocket_rx.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        track_server_response(&text, &mut pending_request_ids);
+                        stdout
+                            .write_all(text.as_bytes())
+                            .await
+                            .context("Failed to write app-server message to stdout")?;
+                        stdout
+                            .write_all(b"\n")
+                            .await
+                            .context("Failed to write app-server message to stdout")?;
+                        stdout
+                            .flush()
+                            .await
+                            .context("Failed to write app-server message to stdout")?;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        anyhow::bail!("Codex websocket proxy closed the connection");
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => return Err(err).context("Codex websocket proxy failed"),
+                }
+            }
+            proxy_result = &mut *proxy_task => {
+                return match proxy_result {
+                    Ok(Ok(())) => anyhow::bail!("Codex websocket proxy stopped"),
+                    Ok(Err(err)) => Err(err).context("Codex websocket proxy failed"),
+                    Err(err) => Err(anyhow::anyhow!("Codex websocket proxy task failed: {err}")),
+                };
+            }
+            _ = tokio::time::sleep(BRIDGE_DRAIN_IDLE_TIMEOUT), if !stdin_open => {
+                anyhow::bail!(
+                    "Timed out waiting for {} app-server response(s) after stdin closed",
+                    pending_request_ids.len()
+                );
+            }
+        }
+    }
+}
+
+/// Records the id of a client request, which the server answers with a response carrying that id.
+fn track_client_request(line: &str, pending_request_ids: &mut HashSet<String>) {
+    let Ok(message) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if message.get("method").is_some()
+        && let Some(id) = message.get("id")
+    {
+        pending_request_ids.insert(id.to_string());
+    }
+}
+
+/// Clears a pending request when the server sends a response with its id. Server requests and
+/// notifications carry a method, so they leave the pending set alone.
+fn track_server_response(text: &str, pending_request_ids: &mut HashSet<String>) {
+    let Ok(message) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    if message.get("method").is_none()
+        && let Some(id) = message.get("id")
+    {
+        pending_request_ids.remove(&id.to_string());
+    }
+}
+
+/// The proxy, its app-server child, and the maintenance tasks behind one codex-switch session.
+struct RuntimeStack {
+    runtime_log: runtime_logging::RuntimeLogGuard,
+    app_server: Child,
+    proxy_url: String,
+    token: String,
+    proxy_task: JoinHandle<Result<()>>,
+    maintenance_shutdown_tx: watch::Sender<bool>,
+    background_runtime_task: JoinHandle<()>,
+    maintenance_task: JoinHandle<()>,
+    current_account_reconcile_task: JoinHandle<()>,
+    token_prewarm_task: JoinHandle<()>,
+}
+
+impl RuntimeStack {
+    async fn start(codex_bin: &str, app_server_args: &[String], start_log: &str) -> Result<Self> {
+        let runtime_log = runtime_logging::init_runtime_tracing()?;
+        startup_log(format_args!(
+            "runtime log: {}",
+            runtime_log.path().display()
+        ));
+        startup_log(start_log);
+        startup_log(format_args!(
+            "codex-switch version: {}",
+            env!("CARGO_PKG_VERSION")
+        ));
+        startup_log(format_args!(
+            "codex version: {}",
+            codex_http::detected_codex_version().unwrap_or_else(|| "unknown".to_string())
+        ));
+        cleanup_legacy_runtime_tokens_at_startup();
+
+        let stage_start = Instant::now();
+        startup_log("initial auto-switch: start");
+        let initial = match auto_switch::auto_switch_allow_running().await {
+            Ok(initial) => {
+                startup_log(format_args!(
+                    "initial auto-switch: done in {} ({})",
+                    format_elapsed(stage_start.elapsed()),
+                    format_auto_switch_result_for_log(&initial)
+                ));
+                Some(initial)
+            }
+            Err(err) => {
+                if let Some(reason) = initial_auto_switch_nonfatal_reason(&err) {
+                    startup_log(format_args!(
+                        "initial auto-switch: no usable replacement in {}; continuing without switch: {reason}",
+                        format_elapsed(stage_start.elapsed())
+                    ));
+                    None
+                } else {
+                    startup_log(format_args!(
+                        "initial auto-switch: failed in {}: {err:#}",
+                        format_elapsed(stage_start.elapsed())
+                    ));
+                    return Err(err).context("Initial account auto-switch failed");
+                }
+            }
+        };
+        if let Some(AutoSwitchResult::CurrentUnsupported { reason, .. }) = initial {
+            startup_log(format_args!(
+                "initial auto-switch: current account unsupported: {reason}"
+            ));
+            anyhow::bail!("current account does not support runtime auto-switch: {reason}");
+        }
+
+        let port = reserve_local_port()?;
+        let app_server_url = format!("ws://127.0.0.1:{port}");
+        let token = websocket_token();
+        let token_sha256 = websocket_token_sha256(&token);
+
+        let stage_start = Instant::now();
+        startup_log(format_args!("app-server: spawn start ({app_server_url})"));
+        let mut app_server =
+            match spawn_app_server(codex_bin, &app_server_url, &token_sha256, app_server_args) {
+                Ok(app_server) => {
+                    startup_log(format_args!(
+                        "app-server: spawned pid={} in {}",
+                        child_pid_for_log(&app_server),
+                        format_elapsed(stage_start.elapsed())
+                    ));
+                    app_server
+                }
+                Err(err) => {
+                    startup_log(format_args!(
+                        "app-server: spawn failed in {}: {err:#}",
+                        format_elapsed(stage_start.elapsed())
+                    ));
+                    return Err(err);
+                }
+            };
+        let stage_start = Instant::now();
+        startup_log("app-server: waiting for ready probe");
+        if let Err(err) = wait_for_app_server_ready(&app_server_url, &token, &mut app_server).await
+        {
+            startup_log(format_args!(
+                "app-server: ready probe failed in {}: {err:#}",
+                format_elapsed(stage_start.elapsed())
+            ));
+            shutdown_child(&mut app_server).await;
+            return Err(err);
+        }
+        startup_log(format_args!(
+            "app-server: ready in {}",
+            format_elapsed(stage_start.elapsed())
+        ));
+
+        let stage_start = Instant::now();
+        startup_log("proxy: bind start");
+        let (proxy_listener, proxy_url) = match bind_proxy_listener().await {
+            Ok(listener) => {
+                startup_log(format_args!(
+                    "proxy: listening at {} in {}",
+                    listener.1,
+                    format_elapsed(stage_start.elapsed())
+                ));
+                listener
+            }
+            Err(err) => {
+                startup_log(format_args!(
+                    "proxy: bind failed in {}: {err:#}",
+                    format_elapsed(stage_start.elapsed())
+                ));
+                shutdown_child(&mut app_server).await;
+                return Err(err);
+            }
+        };
+        let (runtime_command_tx, runtime_command_rx) = mpsc::channel(RUNTIME_COMMAND_BUFFER);
+        let (background_runtime_tx, background_runtime_rx) =
+            mpsc::channel(BACKGROUND_RUNTIME_REQUEST_BUFFER);
+        let runtime_auto_switch_coordinator = shared_runtime_auto_switch_coordinator();
+        let (maintenance_shutdown_tx, maintenance_shutdown_rx) = watch::channel(false);
+        let (runtime_auth_tx, runtime_auth_rx) =
+            watch::channel(RuntimeAuthState::new(Instant::now()));
+        let background_runtime_task = tokio::spawn(run_background_runtime_worker(
+            background_runtime_rx,
+            runtime_command_tx.clone(),
+            runtime_auto_switch_coordinator.clone(),
+            maintenance_shutdown_rx.clone(),
+        ));
+        let maintenance_task = tokio::spawn(run_auto_switch_maintenance(
+            background_runtime_tx.clone(),
+            runtime_auto_switch_coordinator.clone(),
+            maintenance_shutdown_rx.clone(),
+        ));
+        let current_account_reconcile_task = tokio::spawn(run_current_account_reconciler(
+            runtime_command_tx.clone(),
+            maintenance_shutdown_rx.clone(),
+        ));
+        let token_prewarm_task = tokio::spawn(run_token_prewarm_maintenance(
+            runtime_auth_rx,
+            runtime_command_tx.clone(),
+            maintenance_shutdown_rx,
+        ));
+        let proxy_task = tokio::spawn(run_websocket_proxy(
+            proxy_listener,
+            app_server_url.clone(),
+            token.clone(),
+            background_runtime_tx,
+            runtime_auto_switch_coordinator,
+            runtime_auth_tx,
+            runtime_command_rx,
+        ));
+
+        Ok(Self {
+            runtime_log,
+            app_server,
+            proxy_url,
+            token,
+            proxy_task,
+            maintenance_shutdown_tx,
+            background_runtime_task,
+            maintenance_task,
+            current_account_reconcile_task,
+            token_prewarm_task,
+        })
+    }
+
+    /// Stops the proxy, the maintenance tasks, and the app-server child.
+    async fn stop(mut self) {
+        if !self.proxy_task.is_finished() {
+            self.proxy_task.abort();
+            let _ = (&mut self.proxy_task).await;
+        }
+        stop_runtime_background_tasks(
+            self.maintenance_shutdown_tx,
+            self.background_runtime_task,
+            self.maintenance_task,
+            self.current_account_reconcile_task,
+            self.token_prewarm_task,
+        )
+        .await;
+        shutdown_child(&mut self.app_server).await;
+    }
 }
 
 fn startup_log(message: impl std::fmt::Display) {
@@ -743,16 +895,28 @@ fn is_legacy_runtime_token_file_name(file_name: &str) -> bool {
     Uuid::parse_str(uuid).is_ok_and(|parsed| parsed.hyphenated().to_string() == uuid)
 }
 
-fn spawn_app_server(codex_bin: &str, websocket_url: &str, token_sha256: &str) -> Result<Child> {
-    app_server_command(codex_bin, websocket_url, token_sha256)
+fn spawn_app_server(
+    codex_bin: &str,
+    websocket_url: &str,
+    token_sha256: &str,
+    app_server_args: &[String],
+) -> Result<Child> {
+    app_server_command(codex_bin, websocket_url, token_sha256, app_server_args)
         .spawn()
         .with_context(|| format!("Failed to start Codex app-server with {codex_bin}"))
 }
 
-fn app_server_command(codex_bin: &str, websocket_url: &str, token_sha256: &str) -> Command {
+/// Builds `codex app-server`. Forwarded arguments follow the subcommand, as T3 Code passes them.
+fn app_server_command(
+    codex_bin: &str,
+    websocket_url: &str,
+    token_sha256: &str,
+    app_server_args: &[String],
+) -> Command {
     let mut command = Command::new(codex_bin);
     command
         .arg("app-server")
+        .args(app_server_args)
         .arg("--listen")
         .arg(websocket_url)
         .arg("--ws-auth")
@@ -4061,7 +4225,7 @@ mod tests {
 
     #[test]
     fn app_server_command_uses_token_digest_without_token_file() {
-        let command = app_server_command("codex", "ws://127.0.0.1:1234", "0123456789abcdef");
+        let command = app_server_command("codex", "ws://127.0.0.1:1234", "0123456789abcdef", &[]);
         let args = command
             .as_std()
             .get_args()
@@ -4072,6 +4236,66 @@ mod tests {
             args,
             [
                 "app-server",
+                "--listen",
+                "ws://127.0.0.1:1234",
+                "--ws-auth",
+                "capability-token",
+                "--ws-token-sha256",
+                "0123456789abcdef",
+            ]
+        );
+    }
+
+    #[test]
+    fn bridge_tracks_requests_until_their_responses_arrive() {
+        let mut pending = std::collections::HashSet::new();
+
+        super::track_client_request(
+            r#"{"id":1,"method":"thread/list","params":{}}"#,
+            &mut pending,
+        );
+        super::track_client_request(r#"{"method":"initialized"}"#, &mut pending);
+        super::track_client_request(
+            r#"{"id":"abc","method":"turn/start","params":{}}"#,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 2);
+
+        super::track_server_response(
+            r#"{"method":"account/rateLimits/updated","params":{}}"#,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 2);
+
+        super::track_server_response(r#"{"id":1,"result":{}}"#, &mut pending);
+        super::track_server_response(
+            r#"{"id":"abc","error":{"code":-1,"message":"x"}}"#,
+            &mut pending,
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn app_server_command_places_forwarded_args_after_the_subcommand() {
+        let forwarded = ["-c".to_string(), "thread_unload_delay_secs=0".to_string()];
+        let command = app_server_command(
+            "codex",
+            "ws://127.0.0.1:1234",
+            "0123456789abcdef",
+            &forwarded,
+        );
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            args,
+            [
+                "app-server",
+                "-c",
+                "thread_unload_delay_secs=0",
                 "--listen",
                 "ws://127.0.0.1:1234",
                 "--ws-auth",
